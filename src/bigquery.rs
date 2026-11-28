@@ -730,20 +730,27 @@ fn valid_aggregate_cell(name: &str, value: &Value, plan: &ExportPlan) -> bool {
                 && value.bytes().all(|b| b.is_ascii_digit())
                 && value >= plan.start_suffix.as_str()
                 && value <= plan.end_suffix.as_str()
-                && parse_date(
-                    "event_date",
-                    &format!("{}-{}-{}", &value[..4], &value[4..6], &value[6..]),
-                )
-                .is_ok()
+                && {
+                    let year = value[..4].parse::<i32>().unwrap_or(0);
+                    let month = value[4..6].parse::<u8>().unwrap_or(0);
+                    let day = value[6..].parse::<u8>().unwrap_or(0);
+                    year >= 2000
+                        && Month::try_from(month)
+                            .ok()
+                            .and_then(|month| Date::from_calendar_date(year, month, day).ok())
+                            .is_some()
+                }
         }
         "event_label" | "next_event" | "first_user_medium" | "item_category" => {
             if value == "(other)" {
                 return true;
             }
             let max = if name == "item_category" { 64 } else { 40 };
-            !value.is_empty()
-                && value.len() <= max
-                && value.as_bytes()[0].is_ascii_alphabetic()
+            value.len() <= max
+                && value
+                    .as_bytes()
+                    .first()
+                    .is_some_and(|b| b.is_ascii_alphabetic())
                 && value.bytes().all(|b| {
                     b.is_ascii_alphanumeric()
                         || b == b'_'
@@ -1393,6 +1400,9 @@ mod tests {
         for (name, value) in [
             ("event_date", json!("20261031")),
             ("event_date", json!("20261131")),
+            ("event_date", json!("20261100")),
+            ("event_date", json!("2026é11")),
+            ("event_label", json!("")),
             ("observed_sessions", json!("4")),
             ("observed_sessions", json!("private-identifier")),
             ("observed_sessions", json!(null)),
