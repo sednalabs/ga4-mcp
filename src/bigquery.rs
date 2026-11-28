@@ -1079,7 +1079,9 @@ mod tests {
         let plan = fixture(true).plan(args("daily_sessions", true)).unwrap();
         let mut total = None;
         verify_result_count(&json!({"totalRows":"2"}), &plan, 1, true, &mut total).unwrap();
-        assert!(verify_result_count(&json!({"totalRows":"3"}), &plan, 2, false, &mut total).is_err());
+        assert!(
+            verify_result_count(&json!({"totalRows":"3"}), &plan, 2, false, &mut total).is_err()
+        );
         assert!(verify_result_count(&json!({}), &plan, 2, true, &mut total).is_err());
         assert!(verify_result_count(&json!({}), &plan, 1, false, &mut total).is_err());
         verify_result_count(&json!({}), &plan, 2, false, &mut total).unwrap();
