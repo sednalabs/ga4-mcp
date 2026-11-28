@@ -535,6 +535,7 @@ impl BigQueryExportClient {
         let mut verified = false;
         let mut warnings = false;
         let mut seen = HashSet::new();
+        let mut total_rows = None;
         for i in 0..MAX_PAGES {
             verify_job_reference(&page, &job)?;
             check_query_page(&page)?;
@@ -572,6 +573,9 @@ impl BigQueryExportClient {
             } else {
                 None
             };
+            if complete {
+                verify_result_count(&page, &plan, rows.len(), next.is_some(), &mut total_rows)?;
+            }
             if complete && next.is_none() {
                 break;
             }
@@ -607,6 +611,9 @@ impl BigQueryExportClient {
         output["job_status_verified"] = json!(verified);
         output["provider_diagnostics_present"] = json!(warnings);
         output["truncated"] = json!(truncated);
+        // SQL LIMIT may have removed additional groups before pagination.
+        // A fully fetched job does not establish that the uncapped report fits.
+        output["row_limit_reached"] = json!(rows.len() == plan.max_rows as usize);
         output["pages_fetched"] = json!(fetched);
         output["rows"] = json!(rows);
         output["columns"] = json!(plan.columns);
@@ -688,6 +695,38 @@ fn verify_completed_job(status: &Value, expected: &Value) -> Result<(), Analytic
     verify_job_reference(status, expected)?;
     check_query_page(status)?;
     if status.pointer("/status/state").and_then(Value::as_str) != Some("DONE") {
+        return Err(bad_provider());
+    }
+    Ok(())
+}
+
+// BigQuery totalRows is optional, but when supplied it must describe the
+// same bounded SQL result on every page. Never return an apparently complete
+// report when provider counts contradict the rows or continuation token.
+fn verify_result_count(
+    page: &Value,
+    plan: &ExportPlan,
+    fetched: usize,
+    has_next: bool,
+    total: &mut Option<usize>,
+) -> Result<(), AnalyticsError> {
+    if let Some(raw) = page.get("totalRows") {
+        let count = raw
+            .as_str()
+            .and_then(|value| value.parse::<usize>().ok())
+            .filter(|count| *count <= plan.max_rows as usize)
+            .ok_or_else(bad_provider)?;
+        if total.is_some_and(|prior| prior != count) {
+            return Err(bad_provider());
+        }
+        *total = Some(count);
+    }
+    if has_next && fetched >= plan.max_rows as usize {
+        return Err(bad_provider());
+    }
+    if total.is_some_and(|count| {
+        fetched > count || (has_next && fetched == count) || (!has_next && fetched != count)
+    }) {
         return Err(bad_provider());
     }
     Ok(())
@@ -1007,9 +1046,56 @@ mod tests {
         assert_eq!(output["job_complete"], true);
         assert_eq!(output["job_status_verified"], true);
         assert_eq!(output["truncated"], false);
+        assert_eq!(output["row_limit_reached"], false);
         assert_eq!(output["pages_fetched"], 2);
         assert_eq!(output["rows"][0]["observed_sessions"], "42");
         assert_eq!(output["rows"][1]["observed_sessions"], "43");
+    }
+
+    #[tokio::test]
+    async fn provider_fixture_rejects_inconsistent_result_counts() {
+        let reference = json!({"jobId":"job_1","projectId":"billing-fixture","location":"US"});
+        for count in [json!("0"), json!("2"), json!("501"), json!(1), Value::Null] {
+            let mut steps = provider_fixture(json!({"totalBytesProcessed":"1"}));
+            steps.push(step(
+                "POST",
+                "/bigquery/v2/projects/billing-fixture/queries",
+                Some(false),
+                json!({"jobReference":reference,"jobComplete":true,"totalRows":count,"schema":{"fields":[{"name":"event_date"},{"name":"observed_sessions"}]},"rows":[{"f":[{"v":"20261101"},{"v":"42"}]}]}),
+            ));
+            steps.push(step(
+                "GET",
+                "/bigquery/v2/projects/billing-fixture/jobs/job_1",
+                None,
+                json!({"jobReference":reference,"status":{"state":"DONE"}}),
+            ));
+            let error = query_fixture(steps).await.unwrap_err();
+            assert_eq!(error.code(), "BIGQUERY_EXECUTION_UNCONFIRMED");
+        }
+    }
+
+    #[test]
+    fn result_count_is_stable_and_continuations_match_the_bound() {
+        let plan = fixture(true).plan(args("daily_sessions", true)).unwrap();
+        let mut total = None;
+        verify_result_count(&json!({"totalRows":"2"}), &plan, 1, true, &mut total).unwrap();
+        assert!(
+            verify_result_count(&json!({"totalRows":"3"}), &plan, 2, false, &mut total).is_err()
+        );
+        assert!(verify_result_count(&json!({}), &plan, 2, true, &mut total).is_err());
+        assert!(verify_result_count(&json!({}), &plan, 1, false, &mut total).is_err());
+        verify_result_count(&json!({}), &plan, 2, false, &mut total).unwrap();
+        let mut unknown = None;
+        assert!(
+            verify_result_count(
+                &json!({}),
+                &plan,
+                plan.max_rows as usize,
+                true,
+                &mut unknown,
+            )
+            .is_err()
+        );
     }
 
     #[tokio::test]
