@@ -105,6 +105,7 @@ struct CachedAccessToken {
 
 #[derive(Debug, Clone)]
 enum UpstreamAuthMode {
+    RequestHeaderOnly,
     Adc,
     AuthorizedUserAdcFile(PathBuf),
     OAuthRefresh(Arc<OAuthRefreshConfig>),
@@ -112,6 +113,7 @@ enum UpstreamAuthMode {
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum AuthSource {
+    RequestHeaderOnly,
     GoogleDefaultProviderChain,
     GoogleAuthorizedUserAdcFile,
     OAuthRefreshToken,
@@ -120,6 +122,7 @@ pub enum AuthSource {
 impl AuthSource {
     pub fn as_str(self) -> &'static str {
         match self {
+            Self::RequestHeaderOnly => "request_header_only",
             Self::GoogleDefaultProviderChain => "google_default_provider_chain",
             Self::GoogleAuthorizedUserAdcFile => "google_authorized_user_adc_file",
             Self::OAuthRefreshToken => "oauth_refresh_token",
@@ -293,6 +296,17 @@ where
 
 impl AnalyticsApiClient {
     pub async fn from_settings(settings: &Settings) -> Result<Self, AnalyticsError> {
+        Self::build(settings, false)
+    }
+
+    // Explicit local auth CLI diagnostics, never the MCP runtime.
+    pub(crate) async fn from_settings_for_config_probe(
+        settings: &Settings,
+    ) -> Result<Self, AnalyticsError> {
+        Self::build(settings, true)
+    }
+
+    fn build(settings: &Settings, allow_config_probe: bool) -> Result<Self, AnalyticsError> {
         let mut headers = HeaderMap::new();
         let user_agent = HeaderValue::from_str(&settings.user_agent).map_err(|err| {
             AnalyticsError::AuthBootstrap(format!("invalid user-agent value: {err}"))
@@ -329,7 +343,13 @@ impl AnalyticsApiClient {
                 None
             };
 
-        let auth_mode = select_auth_mode(settings)?;
+        let auth_mode = if settings.upstream_token_source == UpstreamTokenSource::RequestHeader
+            && !allow_config_probe
+        {
+            UpstreamAuthMode::RequestHeaderOnly
+        } else {
+            select_auth_mode(settings)?
+        };
 
         let quota_project = select_quota_project(
             settings.upstream_token_source,
@@ -362,6 +382,7 @@ impl AnalyticsApiClient {
 
     pub fn auth_source(&self) -> AuthSource {
         match &self.auth_mode {
+            UpstreamAuthMode::RequestHeaderOnly => AuthSource::RequestHeaderOnly,
             UpstreamAuthMode::Adc => AuthSource::GoogleDefaultProviderChain,
             UpstreamAuthMode::AuthorizedUserAdcFile(_) => AuthSource::GoogleAuthorizedUserAdcFile,
             UpstreamAuthMode::OAuthRefresh(_) => AuthSource::OAuthRefreshToken,
@@ -1118,6 +1139,9 @@ impl AnalyticsApiClient {
             .token_provider
             .get_or_try_init(|| async {
                 match &self.auth_mode {
+                    UpstreamAuthMode::RequestHeaderOnly => Err(
+                        AnalyticsError::missing_request_access_token(self.token_header.to_string()),
+                    ),
                     UpstreamAuthMode::Adc => gcp_auth::provider()
                         .await
                         .map_err(|err| AnalyticsError::AuthBootstrap(err.to_string())),
@@ -1202,6 +1226,9 @@ impl AnalyticsApiClient {
 
     async fn configured_access_token(&self) -> Result<String, AnalyticsError> {
         match &self.auth_mode {
+            UpstreamAuthMode::RequestHeaderOnly => Err(
+                AnalyticsError::missing_request_access_token(self.token_header.to_string()),
+            ),
             UpstreamAuthMode::Adc => {
                 let provider = self.token_provider().await?;
                 let scopes: Vec<&str> = self.analytics_scope.split_whitespace().collect();
@@ -2064,7 +2091,9 @@ fn adc_quota_project_id_for_auth_mode(
     let path = match auth_mode {
         UpstreamAuthMode::AuthorizedUserAdcFile(path) => Some(path.clone()),
         UpstreamAuthMode::Adc if shared_adc => conventional_adc_credentials_path(),
-        UpstreamAuthMode::Adc | UpstreamAuthMode::OAuthRefresh(_) => None,
+        UpstreamAuthMode::Adc
+        | UpstreamAuthMode::RequestHeaderOnly
+        | UpstreamAuthMode::OAuthRefresh(_) => None,
     }?;
     let raw = read_adc_file(&path)?;
     parse_adc_quota_project_id(&raw)
@@ -2634,6 +2663,56 @@ mod tests {
         let root = PathBuf::from("target").join("ga4-mcp-test-fixtures");
         std::fs::create_dir_all(&root).expect("fixture root should be writable");
         root.join(name)
+    }
+
+    #[tokio::test]
+    async fn request_only_runtime_never_loads_or_probes_configured_credentials() {
+        let absent = std::env::temp_dir().join(uuid::Uuid::new_v4().to_string());
+        let settings = Settings {
+            analytics_scope: crate::config::DEFAULT_ANALYTICS_SCOPE.to_owned(),
+            admin_base_url: "https://analyticsadmin.googleapis.com".to_owned(),
+            data_base_url: "https://analyticsdata.googleapis.com".to_owned(),
+            http_timeout: Duration::from_secs(1),
+            max_page_size: 10,
+            max_pages: 1,
+            user_agent: "ga4-request-only-fixture".to_owned(),
+            oauth_client_secret_json: Some(absent.to_string_lossy().into_owned()),
+            oauth_refresh_token: Some("offline-fixture-only".to_owned()),
+            upstream_token_source: UpstreamTokenSource::RequestHeader,
+            upstream_token_header: "x-google-token".to_owned(),
+            quota_project: None,
+            shared_adc: true,
+            scratchpad_session_ttl: Duration::from_secs(60),
+            scratchpad_max_sessions: 1,
+            scratchpad_max_tables_per_session: 1,
+            scratchpad_max_rows_per_session: 10,
+            scratchpad_max_memory_mb: 128,
+            scratchpad_query_timeout: Duration::from_secs(1),
+            scratchpad_max_sql_bytes: 4096,
+            capability_profile: crate::config::CapabilityProfile::ReadOnly,
+            print_tools: false,
+            print_tool_schema: false,
+            command: None,
+        };
+
+        let client = AnalyticsApiClient::from_settings(&settings).await.unwrap();
+        assert_eq!(client.auth_source(), AuthSource::RequestHeaderOnly);
+        assert_eq!(client.quota_project(), None);
+        assert!(client.verify_config_token().await.is_err());
+        assert!(client.access_token().await.is_err());
+        assert!(client.token_provider.get().is_none());
+        assert!(client.oauth_token_provider.get().is_none());
+        assert!(client.cached_oauth_token.read().await.is_none());
+
+        // Explicit local diagnostics still detect broken configured OAuth.
+        assert!(
+            AnalyticsApiClient::from_settings_for_config_probe(&settings)
+                .await
+                .is_err()
+        );
+        let mut fallback = settings;
+        fallback.upstream_token_source = UpstreamTokenSource::RequestHeaderOrConfig;
+        assert!(AnalyticsApiClient::from_settings(&fallback).await.is_err());
     }
 
     #[test]

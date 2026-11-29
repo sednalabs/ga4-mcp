@@ -433,6 +433,7 @@ All settings are available as CLI flags and env vars.
 - Non-loopback HTTP requires explicit allow, TLS and `request_header` mode; server-owned Google credentials are local only.
 - When `GOOGLE_ANALYTICS_MCP_UPSTREAM_TOKEN_SOURCE=config`, auth headers on `/mcp` are rejected if inbound auth is off.
 - When `GOOGLE_ANALYTICS_MCP_UPSTREAM_TOKEN_SOURCE=request_header` (or `request_header_or_config`), request tokens are accepted and used per call.
+- A `request_header` runtime does not load server OAuth client files, initialize local ADC providers or acquire configured credentials. Explicit local `auth status` / `auth doctor` diagnostics can still inspect configured credentials; they do not qualify a hosted request token.
 - `request_header_or_config` is the local convenience mode: request token first, ADC/OAuth-refresh fallback second.
 - `/health` is not auto-whitelisted by the auth surface; when inbound auth is enabled, unauthenticated health checks are denied unless you front the route separately.
 - Inbound OAuth verification (when enabled) is for MCP access control. Upstream GA token source is independently controlled by `GOOGLE_ANALYTICS_MCP_UPSTREAM_TOKEN_SOURCE`.
