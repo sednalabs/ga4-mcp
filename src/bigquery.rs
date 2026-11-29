@@ -16,6 +16,9 @@ const MAX_ROWS: u32 = 500;
 const MAX_RESPONSE: usize = 1024 * 1024;
 const MAX_PAGES: usize = 5;
 const MAX_LINK_PAGES: usize = 5;
+const PREFLIGHT_TIMEOUT: Duration = Duration::from_secs(30);
+// Keep the client deadline above the best-effort server jobTimeoutMs (25s).
+// Neither deadline guarantees remote cancellation.
 const PAID_EXECUTION_TIMEOUT: Duration = Duration::from_secs(30);
 
 #[derive(Deserialize, JsonSchema)]
@@ -335,7 +338,8 @@ impl BigQueryExportClient {
         json!({
             "query": plan.query, "useLegacySql": false, "dryRun": dry_run,
             "location": self.location, "maximumBytesBilled": plan.maximum_bytes.to_string(),
-            "jobTimeoutMs": "30000", "timeoutMs": 5000, "maxResults": plan.max_rows.min(100),
+            "jobCreationMode": "JOB_CREATION_REQUIRED", "createSession": false,
+            "jobTimeoutMs": "25000", "timeoutMs": 5000, "maxResults": plan.max_rows.min(100),
             "parameterMode": "NAMED",
             "queryParameters": [
                 {"name":"start_suffix","parameterType":{"type":"STRING"},"parameterValue":{"value":plan.start_suffix}},
@@ -415,17 +419,53 @@ impl BigQueryExportClient {
         plan: ExportPlan,
         token: &str,
     ) -> Result<Value, AnalyticsError> {
-        self.query_with_paid_deadline(plan, token, PAID_EXECUTION_TIMEOUT)
+        self.query_with_deadlines(plan, token, PREFLIGHT_TIMEOUT, PAID_EXECUTION_TIMEOUT)
             .await
     }
 
-    async fn query_with_paid_deadline(
+    // The preflight and paid phase each have an overall deadline, independent
+    // of the per-request HTTP timeout. A preflight timeout cannot submit a job.
+    async fn query_with_deadlines(
         &self,
         plan: ExportPlan,
         token: &str,
+        preflight_deadline: Duration,
         paid_deadline: Duration,
     ) -> Result<Value, AnalyticsError> {
-        self.verify_link(&plan, token).await?;
+        let (url, mut output, estimate) =
+            tokio::time::timeout(preflight_deadline, self.prepare_query(&plan, token))
+                .await
+                .map_err(|_| {
+                    AnalyticsError::Internal(
+                        "BigQuery preflight timed out; paid execution was not started".to_string(),
+                    )
+                })??;
+        if !plan.execute || estimate > plan.maximum_bytes {
+            output["execution_blocked_by_estimate"] = json!(estimate > plan.maximum_bytes);
+            return Ok(output);
+        }
+        // From the first paid submission onward, even a transport or response
+        // validation failure may have incurred cost. Never expose read-path
+        // retry advice for an execution that cannot be confirmed.
+        // Bound the entire paid phase, not merely each individual HTTP call.
+        // Dropping the local future is NOT remote cancellation and may incur cost.
+        tokio::time::timeout(
+            paid_deadline,
+            self.execute_verified(plan, token, url, output),
+        )
+        .await
+        .map_err(|_| AnalyticsError::BigQueryExecutionUnconfirmed { status: None })?
+        .map_err(|error| AnalyticsError::BigQueryExecutionUnconfirmed {
+            status: error.status_code(),
+        })
+    }
+
+    async fn prepare_query(
+        &self,
+        plan: &ExportPlan,
+        token: &str,
+    ) -> Result<(Url, Value, u64), AnalyticsError> {
+        self.verify_link(plan, token).await?;
         let dataset = self
             .response(
                 self.http
@@ -455,7 +495,7 @@ impl BigQueryExportClient {
                 self.http
                     .post(url.clone())
                     .bearer_auth(token)
-                    .json(&self.request_body(&plan, true)),
+                    .json(&self.request_body(plan, true)),
             )
             .await?;
         check_query_page(&dry)?;
@@ -469,31 +509,14 @@ impl BigQueryExportClient {
             .and_then(Value::as_str)
             .and_then(|s| s.parse::<u64>().ok())
             .ok_or_else(bad_provider)?;
-        let mut output = json!({
+        let output = json!({
             "report_kind":plan.report_kind, "property":plan.property, "dataset":plan.dataset,
             "location":self.location, "estimated_bytes_processed":estimate.to_string(),
             "maximum_bytes_billed":plan.maximum_bytes.to_string(), "executed":false,
             "source":"ga4_daily_bigquery_export", "aggregation":"observed export events, not modeled Data API metrics",
             "privacy":"aggregate groups with at least five records; not an anonymity guarantee"
         });
-        if !plan.execute || estimate > plan.maximum_bytes {
-            output["execution_blocked_by_estimate"] = json!(estimate > plan.maximum_bytes);
-            return Ok(output);
-        }
-        // From the first paid submission onward, even a transport or response
-        // validation failure may have incurred cost. Never expose read-path
-        // retry advice for an execution that cannot be confirmed.
-        // Bound the entire paid phase, not merely each individual HTTP call.
-        // Dropping the local future is NOT remote cancellation and may incur cost.
-        tokio::time::timeout(
-            paid_deadline,
-            self.execute_verified(plan, token, url, output),
-        )
-        .await
-        .map_err(|_| AnalyticsError::BigQueryExecutionUnconfirmed { status: None })?
-        .map_err(|error| AnalyticsError::BigQueryExecutionUnconfirmed {
-            status: error.status_code(),
-        })
+        Ok((url, output, estimate))
     }
 
     async fn execute_verified(
@@ -918,6 +941,9 @@ mod tests {
                 assert_eq!(body["location"], "US");
                 assert_eq!(body["useLegacySql"], false);
                 assert_eq!(body["parameterMode"], "NAMED");
+                assert_eq!(body["jobCreationMode"], "JOB_CREATION_REQUIRED");
+                assert_eq!(body["createSession"], false);
+                assert_eq!(body["jobTimeoutMs"], "25000");
                 assert_eq!(
                     body["queryParameters"][0]["parameterValue"]["value"],
                     "20261101"
@@ -1226,7 +1252,12 @@ mod tests {
         client.fixture = Some(provider.clone());
         let plan = client.plan(args("daily_sessions", true)).unwrap();
         let error = client
-            .query_with_paid_deadline(plan, "fixture-token", Duration::from_millis(100))
+            .query_with_deadlines(
+                plan,
+                "fixture-token",
+                PREFLIGHT_TIMEOUT,
+                Duration::from_millis(100),
+            )
             .await
             .unwrap_err();
         assert!(provider.lock().unwrap().steps.is_empty());
@@ -1238,6 +1269,77 @@ mod tests {
                 .unwrap()
                 .contains("Do not automatically resubmit")
         );
+    }
+
+    #[tokio::test]
+    async fn preflight_deadline_never_submits_paid_job() {
+        // Stall separately at link discovery, dataset verification and dry run.
+        for remaining in [3, 2, 1] {
+            let mut client = fixture(true);
+            let provider = Arc::new(Mutex::new(ProviderFixture {
+                steps: provider_fixture(json!({"totalBytesProcessed":"1"}))
+                    .into_iter()
+                    .chain(std::iter::once(step(
+                        "POST",
+                        "/bigquery/v2/projects/billing-fixture/queries",
+                        Some(false),
+                        json!({}),
+                    )))
+                    .collect(),
+                pause_when_remaining: Some(remaining),
+            }));
+            client.fixture = Some(provider.clone());
+            let plan = client.plan(args("daily_sessions", true)).unwrap();
+            let error = client
+                .query_with_deadlines(
+                    plan,
+                    "fixture-token",
+                    Duration::from_millis(100),
+                    PAID_EXECUTION_TIMEOUT,
+                )
+                .await
+                .unwrap_err();
+            assert!(error.to_string().contains("paid execution was not started"));
+            assert_eq!(provider.lock().unwrap().steps.len(), remaining);
+        }
+    }
+
+    #[tokio::test]
+    async fn local_cancellation_after_paid_submission_never_replays_or_cancels_remotely() {
+        use std::{future::Future, task::Poll};
+
+        for remaining in [1, 0] {
+            let mut steps = provider_fixture(json!({"totalBytesProcessed":"1"}));
+            let reference = json!({"jobId":"job_1","projectId":"billing-fixture","location":"US"});
+            steps.push(step(
+                "POST",
+                "/bigquery/v2/projects/billing-fixture/queries",
+                Some(false),
+                json!({"jobReference":reference,"jobComplete":false}),
+            ));
+            steps.push(step(
+                "GET",
+                "/bigquery/v2/projects/billing-fixture/queries/job_1",
+                None,
+                json!({"jobReference":reference,"jobComplete":false}),
+            ));
+            let mut client = fixture(true);
+            let provider = Arc::new(Mutex::new(ProviderFixture {
+                steps: steps.into(),
+                pause_when_remaining: Some(remaining),
+            }));
+            client.fixture = Some(provider.clone());
+            let plan = client.plan(args("daily_sessions", true)).unwrap();
+            let mut query = Box::pin(client.query(plan, "fixture-token"));
+            std::future::poll_fn(|cx| {
+                assert!(query.as_mut().poll(cx).is_pending());
+                Poll::Ready(())
+            })
+            .await;
+            drop(query);
+            tokio::task::yield_now().await;
+            assert_eq!(provider.lock().unwrap().steps.len(), remaining);
+        }
     }
 
     #[tokio::test]
@@ -1433,7 +1535,7 @@ mod tests {
             assert_eq!(dry["dryRun"], true);
             assert_eq!(run["dryRun"], false);
             assert_eq!(run["maximumBytesBilled"], "100000");
-            assert_eq!(run["jobTimeoutMs"], "30000");
+            assert_eq!(run["jobTimeoutMs"], "25000");
             assert_eq!(run["timeoutMs"], 5000);
             assert_eq!(dry["queryParameters"], run["queryParameters"]);
         }
