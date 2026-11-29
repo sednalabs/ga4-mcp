@@ -650,8 +650,7 @@ mod tests {
                                 || (header != "Proxy-Authorization"
                                     && (!auth || header != "Authorization")));
                         assert_eq!(
-                            validate_http_credential_posture(public, auth, source, header)
-                                .is_ok(),
+                            validate_http_credential_posture(public, auth, source, header).is_ok(),
                             valid
                         );
                     }
