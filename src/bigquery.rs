@@ -349,6 +349,15 @@ impl BigQueryExportClient {
         })
     }
 
+    // A random, non-identifying label enables billing-project reconciliation
+    // even if the submission response is lost. It is not an idempotency key.
+    fn paid_request_body(&self, plan: &ExportPlan) -> (Value, String) {
+        let correlation = uuid::Uuid::new_v4().simple().to_string();
+        let mut body = self.request_body(plan, false);
+        body["labels"] = json!({"ga4_mcp_execution": &correlation});
+        (body, correlation)
+    }
+
     async fn response(&self, request: RequestBuilder) -> Result<Value, AnalyticsError> {
         #[cfg(test)]
         if let Some(fixture) = &self.fixture {
@@ -526,13 +535,20 @@ impl BigQueryExportClient {
         url: Url,
         mut output: Value,
     ) -> Result<Value, AnalyticsError> {
+        let (body, correlation) = self.paid_request_body(&plan);
+        // Emit before the request is sent so a dropped future or lost response
+        // still leaves an operator correlation. No token, query or identity.
+        mcp_toolkit_observability::emit_event(
+            mcp_toolkit_observability::Level::INFO,
+            "ga4_mcp.bigquery.paid_submission",
+            &mcp_toolkit_observability::EventContext::new(),
+            &[mcp_toolkit_observability::safe_text(
+                "ga4_mcp_execution",
+                correlation.as_str(),
+            )],
+        );
         let mut page = self
-            .response(
-                self.http
-                    .post(url)
-                    .bearer_auth(token)
-                    .json(&self.request_body(&plan, false)),
-            )
+            .response(self.http.post(url).bearer_auth(token).json(&body))
             .await?;
         check_query_page(&page)?;
         let job = page.get("jobReference").ok_or_else(bad_provider)?.clone();
@@ -640,8 +656,10 @@ impl BigQueryExportClient {
         output["pages_fetched"] = json!(fetched);
         output["rows"] = json!(rows);
         output["columns"] = json!(plan.columns);
-        output["remote_cancellation"] =
-            json!("read-only scope cannot cancel jobs; 30-second job timeout is best effort");
+        output["execution_correlation"] = json!(correlation);
+        output["remote_cancellation"] = json!(
+            "read-only scope cannot cancel jobs; 25-second server job timeout is best effort"
+        );
         Ok(output)
     }
 }
@@ -944,6 +962,17 @@ mod tests {
                 assert_eq!(body["jobCreationMode"], "JOB_CREATION_REQUIRED");
                 assert_eq!(body["createSession"], false);
                 assert_eq!(body["jobTimeoutMs"], "25000");
+                if dry {
+                    assert!(body.get("labels").is_none());
+                } else {
+                    let label = body["labels"]["ga4_mcp_execution"].as_str().unwrap();
+                    assert_eq!(label.len(), 32);
+                    assert_eq!(
+                        uuid::Uuid::parse_str(label).unwrap().get_version(),
+                        Some(uuid::Version::Random)
+                    );
+                    assert_eq!(body["labels"].as_object().unwrap().len(), 1);
+                }
                 assert_eq!(
                     body["queryParameters"][0]["parameterValue"]["value"],
                     "20261101"
@@ -1531,7 +1560,12 @@ mod tests {
                 assert!(plan.query.contains("{0,63}"));
             }
             let dry = client.request_body(&plan, true);
-            let run = client.request_body(&plan, false);
+            let (run, correlation) = client.paid_request_body(&plan);
+            let (next, next_correlation) = client.paid_request_body(&plan);
+            assert_ne!(correlation, next_correlation);
+            assert_eq!(run["labels"]["ga4_mcp_execution"], correlation);
+            assert_eq!(next["labels"]["ga4_mcp_execution"], next_correlation);
+            assert!(dry.get("labels").is_none());
             assert_eq!(dry["dryRun"], true);
             assert_eq!(run["dryRun"], false);
             assert_eq!(run["maximumBytesBilled"], "100000");
