@@ -1158,7 +1158,12 @@ mod tests {
     #[tokio::test]
     async fn provider_fixture_rejects_unbound_terminal_job_before_returning_rows() {
         let reference = json!({"jobId":"job_1","projectId":"billing-fixture","location":"US"});
-        for label in [None, Some(Value::Null), Some(json!(42)), Some(json!("wrong"))] {
+        for label in [
+            None,
+            Some(Value::Null),
+            Some(json!(42)),
+            Some(json!("wrong")),
+        ] {
             let mut steps = provider_fixture(json!({"totalBytesProcessed":"1"}));
             steps.push(step(
                 "POST",
