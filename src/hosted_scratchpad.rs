@@ -1476,7 +1476,8 @@ mod tests {
                     let Ok(upstream) = forwarded.send().await else {
                         return StatusCode::BAD_GATEWAY.into_response();
                     };
-                    let mut response = axum::response::Response::builder().status(upstream.status());
+                    let mut response =
+                        axum::response::Response::builder().status(upstream.status());
                     for name in ["content-type", "www-authenticate", "mcp-session-id"] {
                         for value in upstream.headers().get_all(name).iter() {
                             response = response.header(name, value.clone());
