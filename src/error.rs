@@ -42,9 +42,12 @@ pub enum AnalyticsError {
     UpstreamApi { status: u16, message: String },
 
     #[error(
-        "BigQuery execution not confirmed; inspect the billing project before any new submission"
+        "BigQuery execution not confirmed; inspect the billing project before any new submission; execution correlation: {correlation}"
     )]
-    BigQueryExecutionUnconfirmed { status: Option<u16> },
+    BigQueryExecutionUnconfirmed {
+        status: Option<u16>,
+        correlation: String,
+    },
 
     #[error("GA4 mutation outcome not confirmed; inspect the resource before any new submission")]
     MutationOutcomeUnknown { status: Option<u16> },
@@ -135,7 +138,7 @@ impl AnalyticsError {
     pub fn status_code(&self) -> Option<u16> {
         match self {
             Self::UpstreamApi { status, .. } => Some(*status),
-            Self::BigQueryExecutionUnconfirmed { status } => *status,
+            Self::BigQueryExecutionUnconfirmed { status, .. } => *status,
             Self::MutationOutcomeUnknown { status } => *status,
             _ => None,
         }
@@ -171,7 +174,7 @@ impl AnalyticsError {
             Self::MutationOutcomeUnknown { status } => {
                 status.map(|status| format!("http_{status}"))
             }
-            Self::BigQueryExecutionUnconfirmed { status } => {
+            Self::BigQueryExecutionUnconfirmed { status, .. } => {
                 status.map(|status| format!("http_{status}"))
             }
             Self::ScratchpadEngine(_) => Some("duckdb".to_string()),

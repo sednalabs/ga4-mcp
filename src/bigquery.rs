@@ -458,15 +458,23 @@ impl BigQueryExportClient {
         // retry advice for an execution that cannot be confirmed.
         // Bound the entire paid phase, not merely each individual HTTP call.
         // Dropping the local future is NOT remote cancellation and may incur cost.
-        tokio::time::timeout(
+        let (body, correlation) = self.paid_request_body(&plan);
+        match tokio::time::timeout(
             paid_deadline,
-            self.execute_verified(plan, token, url, output),
+            self.execute_verified(plan, token, url, output, body, &correlation),
         )
         .await
-        .map_err(|_| AnalyticsError::BigQueryExecutionUnconfirmed { status: None })?
-        .map_err(|error| AnalyticsError::BigQueryExecutionUnconfirmed {
-            status: error.status_code(),
-        })
+        {
+            Ok(Ok(value)) => Ok(value),
+            Ok(Err(error)) => Err(AnalyticsError::BigQueryExecutionUnconfirmed {
+                status: error.status_code(),
+                correlation,
+            }),
+            Err(_) => Err(AnalyticsError::BigQueryExecutionUnconfirmed {
+                status: None,
+                correlation,
+            }),
+        }
     }
 
     async fn prepare_query(
@@ -534,8 +542,9 @@ impl BigQueryExportClient {
         token: &str,
         url: Url,
         mut output: Value,
+        body: Value,
+        correlation: &str,
     ) -> Result<Value, AnalyticsError> {
-        let (body, correlation) = self.paid_request_body(&plan);
         // Emit before the request is sent so a dropped future or lost response
         // still leaves an operator correlation. No token, query or identity.
         mcp_toolkit_observability::emit_event(
@@ -544,7 +553,7 @@ impl BigQueryExportClient {
             &mcp_toolkit_observability::EventContext::new(),
             &[mcp_toolkit_observability::safe_text(
                 "ga4_mcp_execution",
-                correlation.as_str(),
+                correlation,
             )],
         );
         let mut page = self
@@ -929,6 +938,7 @@ mod tests {
     pub(super) struct ProviderFixture {
         steps: VecDeque<ExpectedRequest>,
         pause_when_remaining: Option<usize>,
+        paid_correlation: Option<String>,
     }
 
     impl ProviderFixture {
@@ -972,6 +982,7 @@ mod tests {
                         Some(uuid::Version::Random)
                     );
                     assert_eq!(body["labels"].as_object().unwrap().len(), 1);
+                    assert!(self.paid_correlation.replace(label.to_string()).is_none());
                 }
                 assert_eq!(
                     body["queryParameters"][0]["parameterValue"]["value"],
@@ -1024,14 +1035,22 @@ mod tests {
         let provider = Arc::new(Mutex::new(ProviderFixture {
             steps: steps.into(),
             pause_when_remaining: None,
+            paid_correlation: None,
         }));
         client.fixture = Some(provider.clone());
         let plan = client.plan(args("daily_sessions", true)).unwrap();
         let result = client.query(plan, "fixture-token").await;
-        assert!(
-            provider.lock().unwrap().steps.is_empty(),
-            "missing expected provider call"
-        );
+        let provider = provider.lock().unwrap();
+        assert!(provider.steps.is_empty(), "missing expected provider call");
+        if let Some(label) = &provider.paid_correlation {
+            match &result {
+                Ok(output) => assert_eq!(output["execution_correlation"], label.as_str()),
+                Err(error) => {
+                    assert_eq!(error.code(), "BIGQUERY_EXECUTION_UNCONFIRMED");
+                    assert!(error.to_string().contains(label));
+                }
+            }
+        }
         result
     }
 
@@ -1277,6 +1296,7 @@ mod tests {
         let provider = Arc::new(Mutex::new(ProviderFixture {
             steps: steps.into(),
             pause_when_remaining: Some(0),
+            paid_correlation: None,
         }));
         client.fixture = Some(provider.clone());
         let plan = client.plan(args("daily_sessions", true)).unwrap();
@@ -1289,9 +1309,15 @@ mod tests {
             )
             .await
             .unwrap_err();
-        assert!(provider.lock().unwrap().steps.is_empty());
+        let provider = provider.lock().unwrap();
+        assert!(provider.steps.is_empty());
         assert_eq!(error.code(), "BIGQUERY_EXECUTION_UNCONFIRMED");
         assert!(error.status_code().is_none());
+        assert!(
+            error
+                .to_string()
+                .contains(provider.paid_correlation.as_deref().unwrap())
+        );
         assert!(
             error
                 .hint()
@@ -1316,6 +1342,7 @@ mod tests {
                     )))
                     .collect(),
                 pause_when_remaining: Some(remaining),
+                paid_correlation: None,
             }));
             client.fixture = Some(provider.clone());
             let plan = client.plan(args("daily_sessions", true)).unwrap();
@@ -1356,6 +1383,7 @@ mod tests {
             let provider = Arc::new(Mutex::new(ProviderFixture {
                 steps: steps.into(),
                 pause_when_remaining: Some(remaining),
+                paid_correlation: None,
             }));
             client.fixture = Some(provider.clone());
             let plan = client.plan(args("daily_sessions", true)).unwrap();
@@ -1386,6 +1414,7 @@ mod tests {
         let provider = Arc::new(Mutex::new(ProviderFixture {
             steps: steps.into(),
             pause_when_remaining: Some(1),
+            paid_correlation: None,
         }));
         client.fixture = Some(provider.clone());
         let plan = client.plan(args("daily_sessions", true)).unwrap();
@@ -1457,6 +1486,13 @@ mod tests {
                 assert_eq!(payload["error"]["code"], "BIGQUERY_EXECUTION_UNCONFIRMED");
                 assert_eq!(payload["error"]["status_code"], status);
                 assert_eq!(payload["error"]["detail"], "retry_safe=false");
+                let message = payload["error"]["message"].as_str().unwrap();
+                let correlation = message.rsplit_once("execution correlation: ").unwrap().1;
+                assert_eq!(correlation.len(), 32);
+                assert_eq!(
+                    uuid::Uuid::parse_str(correlation).unwrap().get_version(),
+                    Some(uuid::Version::Random)
+                );
                 let hint = payload["error"]["hint"].as_str().unwrap();
                 assert!(hint.contains("Do not automatically resubmit"));
                 assert!(!hint.contains("backoff"));
