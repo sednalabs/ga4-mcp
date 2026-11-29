@@ -38,8 +38,10 @@ surface itself is read/report oriented.
 - `config`: intended for deliberate service-owned automation using ADC, a
   service account, or configured OAuth refresh-token settings.
 
-Do not expose `request_header_or_config` as an anonymous public surface. A
-missing request token could silently fall back to a server-held Google identity.
+Non-loopback HTTP requires `request_header`, even with inbound MCP auth enabled.
+Server-held credentials and fallback modes are restricted to local HTTP or stdio.
+When inbound MCP OAuth is enabled, the Google token must use a separate header;
+`proxy-authorization` is never accepted as the Google token header.
 Local browser login stores a GA4-specific authorized-user ADC file under
 `<user-config>/ga4-mcp/gcloud` by default. With `--client-id-file` and no
 `--shared-adc`, `ga4-mcp` uses its own browser OAuth helper and does not use
