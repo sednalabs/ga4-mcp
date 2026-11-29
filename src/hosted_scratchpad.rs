@@ -1452,7 +1452,9 @@ mod tests {
                 let upstream = upstreams[proxy_counter.fetch_add(1, Ordering::SeqCst) % 2].clone();
                 async move {
                     let (parts, body) = request.into_parts();
-                    let body = axum::body::to_bytes(body, 64 * 1024).await.unwrap();
+                    let Ok(body) = axum::body::to_bytes(body, 64 * 1024).await else {
+                        return StatusCode::BAD_REQUEST.into_response();
+                    };
                     let mut forwarded = client.post(upstream).body(body);
                     // Preserve duplicate security headers instead of silently
                     // collapsing them into a single credential at the proxy.
@@ -1483,9 +1485,10 @@ mod tests {
                             response = response.header(name, value.clone());
                         }
                     }
-                    response
-                        .body(axum::body::Body::from(upstream.bytes().await.unwrap()))
-                        .unwrap()
+                    let Ok(bytes) = upstream.bytes().await else {
+                        return StatusCode::BAD_GATEWAY.into_response();
+                    };
+                    response.body(axum::body::Body::from(bytes)).unwrap()
                 }
             }),
         );
@@ -1568,7 +1571,14 @@ mod tests {
             denied.status(),
             StatusCode::UNAUTHORIZED | StatusCode::FORBIDDEN
         ));
-        assert_eq!(proxy_calls.load(Ordering::SeqCst), 6);
+        let oversized = http
+            .post(&proxy_endpoint)
+            .body(vec![b'x'; 64 * 1024 + 1])
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(oversized.status(), StatusCode::BAD_REQUEST);
+        assert_eq!(proxy_calls.load(Ordering::SeqCst), 7);
         assert_eq!(report_calls.load(Ordering::SeqCst), 8);
         proxy_task.abort();
 
