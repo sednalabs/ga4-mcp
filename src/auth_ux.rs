@@ -407,7 +407,7 @@ async fn print_doctor(settings: &Settings, args: &AuthDoctorArgs) -> Result<()> 
 
 async fn build_auth_report(settings: &Settings, verify_token: bool) -> AuthReport {
     let detection = detect_credentials(settings.shared_adc);
-    let client = AnalyticsApiClient::from_settings(settings).await;
+    let client = AnalyticsApiClient::from_settings_for_config_probe(settings).await;
     let mut detected_auth_source = None;
     let mut detected_quota_project = settings.quota_project.clone();
     let verification = match client {
