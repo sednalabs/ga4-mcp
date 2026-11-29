@@ -17,6 +17,8 @@ const MAX_RESPONSE: usize = 1024 * 1024;
 const MAX_PAGES: usize = 5;
 const MAX_LINK_PAGES: usize = 5;
 const PREFLIGHT_TIMEOUT: Duration = Duration::from_secs(30);
+// Keep the client deadline above the best-effort server jobTimeoutMs (25s).
+// Neither deadline guarantees remote cancellation.
 const PAID_EXECUTION_TIMEOUT: Duration = Duration::from_secs(30);
 
 #[derive(Deserialize, JsonSchema)]
@@ -337,7 +339,7 @@ impl BigQueryExportClient {
             "query": plan.query, "useLegacySql": false, "dryRun": dry_run,
             "location": self.location, "maximumBytesBilled": plan.maximum_bytes.to_string(),
             "jobCreationMode": "JOB_CREATION_REQUIRED", "createSession": false,
-            "jobTimeoutMs": "30000", "timeoutMs": 5000, "maxResults": plan.max_rows.min(100),
+            "jobTimeoutMs": "25000", "timeoutMs": 5000, "maxResults": plan.max_rows.min(100),
             "parameterMode": "NAMED",
             "queryParameters": [
                 {"name":"start_suffix","parameterType":{"type":"STRING"},"parameterValue":{"value":plan.start_suffix}},
@@ -941,7 +943,7 @@ mod tests {
                 assert_eq!(body["parameterMode"], "NAMED");
                 assert_eq!(body["jobCreationMode"], "JOB_CREATION_REQUIRED");
                 assert_eq!(body["createSession"], false);
-                assert_eq!(body["jobTimeoutMs"], "30000");
+                assert_eq!(body["jobTimeoutMs"], "25000");
                 assert_eq!(
                     body["queryParameters"][0]["parameterValue"]["value"],
                     "20261101"
@@ -1308,8 +1310,7 @@ mod tests {
 
         for remaining in [1, 0] {
             let mut steps = provider_fixture(json!({"totalBytesProcessed":"1"}));
-            let reference =
-                json!({"jobId":"job_1","projectId":"billing-fixture","location":"US"});
+            let reference = json!({"jobId":"job_1","projectId":"billing-fixture","location":"US"});
             steps.push(step(
                 "POST",
                 "/bigquery/v2/projects/billing-fixture/queries",
@@ -1534,7 +1535,7 @@ mod tests {
             assert_eq!(dry["dryRun"], true);
             assert_eq!(run["dryRun"], false);
             assert_eq!(run["maximumBytesBilled"], "100000");
-            assert_eq!(run["jobTimeoutMs"], "30000");
+            assert_eq!(run["jobTimeoutMs"], "25000");
             assert_eq!(run["timeoutMs"], 5000);
             assert_eq!(dry["queryParameters"], run["queryParameters"]);
         }
