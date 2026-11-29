@@ -56,8 +56,9 @@ Options:
   -h, --help               Show this help.
 
 This is intended for loopback/local user services. If the env file binds the
-service to a non-loopback address without inbound auth enabled, the script
-refuses to configure server-side credential fallback.
+service to a non-loopback address, the script refuses to configure server-side
+credential fallback. With inbound MCP auth enabled on loopback, the script uses
+a separate Google token header.
 EOF
 }
 
@@ -324,9 +325,17 @@ auth_enabled="$(env_value GA4_MCP_AUTH_ENABLED "$ENV_FILE")"
 bind_addr="${bind_addr:-127.0.0.1:9420}"
 auth_enabled="${auth_enabled:-0}"
 
-if ! is_loopback_bind "$bind_addr" && [[ "$auth_enabled" != "1" ]]; then
-  die "refusing to enable server-side credential fallback for non-loopback bind '$bind_addr' without GA4_MCP_AUTH_ENABLED=1"
+if ! is_loopback_bind "$bind_addr"; then
+  die "refusing to enable server-side credential fallback for non-loopback bind '$bind_addr'"
 fi
+allow_non_loopback="$(env_value GA4_MCP_ALLOW_NON_LOOPBACK "$ENV_FILE")"
+case "${allow_non_loopback,,}" in
+  1|true|yes|on) die "refusing server-side credential fallback with GA4_MCP_ALLOW_NON_LOOPBACK enabled" ;;
+esac
+google_header="authorization"
+case "${auth_enabled,,}" in
+  1|true|yes|on) google_header="x-google-access-token" ;;
+esac
 
 backup="${ENV_FILE}.bak.$(date +%Y%m%d%H%M%S)"
 cp "$ENV_FILE" "$backup"
@@ -334,7 +343,7 @@ chmod 600 "$backup"
 
 set_env_value "$ENV_FILE" "GOOGLE_ANALYTICS_MCP_SCOPE" "https://www.googleapis.com/auth/analytics.readonly"
 set_env_value "$ENV_FILE" "GOOGLE_ANALYTICS_MCP_UPSTREAM_TOKEN_SOURCE" "request_header_or_config"
-set_env_value "$ENV_FILE" "GOOGLE_ANALYTICS_MCP_UPSTREAM_TOKEN_HEADER" "authorization"
+set_env_value "$ENV_FILE" "GOOGLE_ANALYTICS_MCP_UPSTREAM_TOKEN_HEADER" "$google_header"
 if [[ "$SHARED_ADC" -eq 1 ]]; then
   set_env_value "$ENV_FILE" "GOOGLE_ANALYTICS_MCP_SHARED_ADC" "true"
 else
