@@ -73,6 +73,10 @@ pub async fn run_http_server(mut server: AnalyticsMcp, mut settings: HttpSetting
             server.upstream_token_header(),
         )?;
     }
+    settings.validate_upstream_credential_posture(
+        server.upstream_token_source(),
+        server.upstream_token_header(),
+    )?;
     let auth_layer = build_auth_surface_layer(&settings).await?;
     let router = build_http_router(server, &settings, auth_layer)?;
 

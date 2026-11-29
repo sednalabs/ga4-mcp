@@ -215,7 +215,9 @@ export GOOGLE_ANALYTICS_MCP_UPSTREAM_TOKEN_HEADER=authorization
 ```
 
 In this mode, each MCP request must carry a Google access token (usually
-`Authorization: Bearer <token>`), acquired by the client's interactive OAuth flow.
+`Authorization: Bearer <token>` when inbound MCP auth is disabled), acquired by
+the client's interactive OAuth flow. When inbound MCP OAuth is enabled, use a
+separate Google token header such as `x-google-access-token`.
 
 #### Hybrid local mode
 
@@ -226,8 +228,7 @@ export GOOGLE_ANALYTICS_MCP_UPSTREAM_TOKEN_HEADER=authorization
 
 Use this for loopback user-level services when you want painless local ADC
 fallback without breaking clients that already send per-request Google tokens.
-Do not expose this mode publicly unless inbound MCP auth is enabled and
-configured deliberately.
+This mode is restricted to loopback HTTP even when inbound MCP auth is enabled.
 
 Google OAuth endpoints for client configuration:
 
@@ -429,7 +430,7 @@ All settings are available as CLI flags and env vars.
 - No GA mutation/write tools.
 - Input validation fails closed on malformed ids/arguments.
 - Capability profile gates scratchpad access.
-- Non-loopback HTTP requires explicit allow + TLS.
+- Non-loopback HTTP requires explicit allow, TLS and `request_header` mode; server-owned Google credentials are local only.
 - When `GOOGLE_ANALYTICS_MCP_UPSTREAM_TOKEN_SOURCE=config`, auth headers on `/mcp` are rejected if inbound auth is off.
 - When `GOOGLE_ANALYTICS_MCP_UPSTREAM_TOKEN_SOURCE=request_header` (or `request_header_or_config`), request tokens are accepted and used per call.
 - `request_header_or_config` is the local convenience mode: request token first, ADC/OAuth-refresh fallback second.

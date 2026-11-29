@@ -107,11 +107,13 @@ GA4_MCP_BIND_ADDR=127.0.0.1:9420 \
 cargo run --release --bin ga4-mcp-http
 ```
 
-Non-loopback exposure requires an explicit network allowlist and TLS:
+Non-loopback exposure requires per-request Google credentials, an explicit network allowlist and TLS:
 
 ```bash
 GA4_MCP_BIND_ADDR=0.0.0.0:9420 \
 GA4_MCP_ALLOW_NON_LOOPBACK=1 \
+GOOGLE_ANALYTICS_MCP_UPSTREAM_TOKEN_SOURCE=request_header \
+GOOGLE_ANALYTICS_MCP_UPSTREAM_TOKEN_HEADER=x-google-access-token \
 GA4_MCP_ALLOWED_CIDRS=192.168.1.0/24,127.0.0.1/32,::1/128 \
 GA4_MCP_ALLOWED_HOSTS=ga4-mcp.example.com,localhost,127.0.0.1 \
 GA4_MCP_TLS_CERT_PATH=/etc/ga4-mcp/tls/fullchain.pem \
