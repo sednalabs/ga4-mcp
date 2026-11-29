@@ -670,7 +670,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn actual_http_dispatch_isolates_verified_principals_and_rejects_limit_changes() {
+    async fn actual_tls_dispatch_isolates_verified_principals_and_rejects_limit_changes() {
         use axum::{Json, Router, routing::get, routing::post};
         use jsonwebtoken::{Algorithm, EncodingKey, Header, encode};
         use mcp_toolkit_auth::{
@@ -680,6 +680,61 @@ mod tests {
         use std::net::SocketAddr;
         use std::sync::atomic::AtomicUsize;
         use std::time::{SystemTime, UNIX_EPOCH};
+
+        // Synthetic loopback-only TLS identity; the CA private key was discarded.
+        // These public test credentials are never accepted by production trust.
+        const TLS_CA: &str = concat!(
+            "-----BEGIN CERTIFICATE-----\n",
+            "MIIBZjCCAQygAwIBAgIUPKVYejvXKMFP/9042Kbf9qsVP9kwCgYIKoZIzj0EAwIw\n",
+            "HzEdMBsGA1UEAwwUR0E0IGxvb3BiYWNrIHRlc3QgQ0EwHhcNMjAwMTAxMDAwMDAw\n",
+            "WhcNNDAwMTAxMDAwMDAwWjAfMR0wGwYDVQQDDBRHQTQgbG9vcGJhY2sgdGVzdCBD\n",
+            "QTBZMBMGByqGSM49AgEGCCqGSM49AwEHA0IABKeO4qZcqR+XNEeiX3ZGPKxhSecT\n",
+            "lU+pAylDtYE9KzN2GTuxiVIEAjC+mNeHDjJozrOmzqlE1up0I7qcwJzdw6KjJjAk\n",
+            "MBIGA1UdEwEB/wQIMAYBAf8CAQAwDgYDVR0PAQH/BAQDAgEGMAoGCCqGSM49BAMC\n",
+            "A0gAMEUCIEanchkk3dvfAxAhaLDNU8xMLVJ0aJNikKePyW6E6yGZAiEAyCsceBDK\n",
+            "1cjHpWce4fiEOjrT4+N8CalCph7bKXDrj0U=\n",
+            "-----END CERTIFICATE-----\n"
+        );
+        const TLS_CERT: &str = concat!(
+            "-----BEGIN CERTIFICATE-----\n",
+            "MIIBiTCCATCgAwIBAgIUSwGLZU+VvPqmlX3D62AciN3So6swCgYIKoZIzj0EAwIw\n",
+            "HzEdMBsGA1UEAwwUR0E0IGxvb3BiYWNrIHRlc3QgQ0EwHhcNMjAwMTAxMDAwMDAw\n",
+            "WhcNNDAwMTAxMDAwMDAwWjAjMSEwHwYDVQQDDBhHQTQgbG9vcGJhY2sgdGVzdCBz\n",
+            "ZXJ2ZXIwWTATBgcqhkjOPQIBBggqhkjOPQMBBwNCAATgLmiQ3zy2OMU5MSXigRr0\n",
+            "IAWE2jFlbZCnQIaZMh1kF19rjMrfalvekiiFbq8JtK9muBkf9hoxBj2RuVES+Ccf\n",
+            "o0YwRDAMBgNVHRMBAf8EAjAAMA8GA1UdEQQIMAaHBH8AAAEwEwYDVR0lBAwwCgYI\n",
+            "KwYBBQUHAwEwDgYDVR0PAQH/BAQDAgeAMAoGCCqGSM49BAMCA0cAMEQCIDw1xBHJ\n",
+            "uV/W2YZO1Q9ROwtjx+Fn5R496c3cJAgHkj+fAiARjRVHMl8Bl6HVJFHlYF4/akhz\n",
+            "zY9OIH1il35A81pUmg==\n",
+            "-----END CERTIFICATE-----\n"
+        );
+        const TLS_KEY: &str = concat!(
+            "-----BEGIN PRIVATE KEY-----\n",
+            "MIGHAgEAMBMGByqGSM49AgEGCCqGSM49AwEHBG0wawIBAQQgSkPi2C0UUOFGtIJ/\n",
+            "qJE0FbzcOrC3zXUceWIKl+O26o2hRANCAATgLmiQ3zy2OMU5MSXigRr0IAWE2jFl\n",
+            "bZCnQIaZMh1kF19rjMrfalvekiiFbq8JtK9muBkf9hoxBj2RuVES+Ccf\n",
+            "-----END PRIVATE KEY-----\n"
+        );
+        async fn serve_tls(app: Router) -> (String, tokio::task::JoinHandle<()>) {
+            let _ = rustls::crypto::ring::default_provider().install_default();
+            let config = axum_server::tls_rustls::RustlsConfig::from_pem(
+                TLS_CERT.as_bytes().to_vec(),
+                TLS_KEY.as_bytes().to_vec(),
+            )
+            .await
+            .unwrap();
+            let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+            listener.set_nonblocking(true).unwrap();
+            let endpoint = format!("https://{}/mcp", listener.local_addr().unwrap());
+            let task = tokio::spawn(async move {
+                axum_server::from_tcp_rustls(listener, config)
+                    .unwrap()
+                    .serve(app.into_make_service_with_connect_info::<SocketAddr>())
+                    .await
+                    .unwrap();
+            });
+            (endpoint, task)
+        }
 
         const ISSUER: &str = "https://issuer.fixture.test";
         const RESOURCE: &str = "https://resource.fixture.test/mcp";
@@ -891,22 +946,47 @@ mod tests {
             )
             .unwrap()
         };
-        let app = build_app(server.clone());
-        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-        let endpoint = format!("http://{}/mcp", listener.local_addr().unwrap());
-        let task = tokio::spawn(async move {
-            axum::serve(
-                listener,
-                app.into_make_service_with_connect_info::<SocketAddr>(),
-            )
-            .await
-            .unwrap()
-        });
+        let (endpoint, task) = serve_tls(build_app(server.clone())).await;
         let http = Client::builder()
             .no_proxy()
+            .https_only(true)
+            .http1_only()
+            .tls_certs_only([reqwest::Certificate::from_pem(TLS_CA.as_bytes()).unwrap()])
             .timeout(Duration::from_secs(10))
             .build()
             .unwrap();
+
+        // A normal client must reject the fixture CA. No disabling certificate
+        // or hostname verification, and no plaintext retry.
+        let untrusted = Client::builder()
+            .no_proxy()
+            .https_only(true)
+            .timeout(Duration::from_secs(10))
+            .build()
+            .unwrap();
+        assert!(untrusted.get(&endpoint).send().await.is_err());
+        let address: SocketAddr = endpoint
+            .strip_prefix("https://")
+            .unwrap()
+            .strip_suffix("/mcp")
+            .unwrap()
+            .parse()
+            .unwrap();
+        let wrong_name = Client::builder()
+            .no_proxy()
+            .https_only(true)
+            .tls_certs_only([reqwest::Certificate::from_pem(TLS_CA.as_bytes()).unwrap()])
+            .resolve("wrong.fixture.test", address)
+            .timeout(Duration::from_secs(10))
+            .build()
+            .unwrap();
+        assert!(
+            wrong_name
+                .get(format!("https://wrong.fixture.test:{}/mcp", address.port()))
+                .send()
+                .await
+                .is_err()
+        );
 
         let call_at =
             |url: &str, token: String, google: &'static str, tool: &'static str, args: Value| {
@@ -1196,17 +1276,7 @@ mod tests {
             .unwrap();
         fresh_client.install_report_fixture(&provider_url);
         server.client = Arc::new(fresh_client);
-        let fresh_app = build_app(server);
-        let fresh_listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-        let fresh_endpoint = format!("http://{}/mcp", fresh_listener.local_addr().unwrap());
-        let fresh_task = tokio::spawn(async move {
-            axum::serve(
-                fresh_listener,
-                fresh_app.into_make_service_with_connect_info::<SocketAddr>(),
-            )
-            .await
-            .unwrap()
-        });
+        let (fresh_endpoint, fresh_task) = serve_tls(build_app(server)).await;
         for (token, google) in [
             (a.clone(), "fixture-google-a"),
             (b.clone(), "fixture-google-b"),
@@ -1273,17 +1343,7 @@ mod tests {
                 "x-google-token".to_owned(),
             );
             assert!(read_server.hosted_scratchpad.is_none());
-            let app = build_app(read_server);
-            let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-            let url = format!("http://{}/mcp", listener.local_addr().unwrap());
-            let task = tokio::spawn(async move {
-                axum::serve(
-                    listener,
-                    app.into_make_service_with_connect_info::<SocketAddr>(),
-                )
-                .await
-                .unwrap()
-            });
+            let (url, task) = serve_tls(build_app(read_server)).await;
             read_replicas.push((url, task));
         }
         let report_args = json!({
