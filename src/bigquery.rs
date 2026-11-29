@@ -611,6 +611,7 @@ impl BigQueryExportClient {
                         )
                         .await?;
                     verify_completed_job(&status, &job)?;
+                    verify_job_correlation(&status, correlation)?;
                     verified = true;
                 }
                 append_rows(&page, &plan, &mut rows)?;
@@ -745,6 +746,20 @@ fn verify_completed_job(status: &Value, expected: &Value) -> Result<(), Analytic
     verify_job_reference(status, expected)?;
     check_query_page(status)?;
     if status.pointer("/status/state").and_then(Value::as_str) != Some("DONE") {
+        return Err(bad_provider());
+    }
+    Ok(())
+}
+
+// A matching job reference is necessary but not sufficient: it originates
+// from the submission response. Bind the authoritative job configuration to
+// the random label actually sent with this execution before accepting rows.
+fn verify_job_correlation(status: &Value, expected: &str) -> Result<(), AnalyticsError> {
+    if status
+        .pointer("/configuration/labels/ga4_mcp_execution")
+        .and_then(Value::as_str)
+        != Some(expected)
+    {
         return Err(bad_provider());
     }
     Ok(())
@@ -989,7 +1004,24 @@ mod tests {
                     "20261101"
                 );
             }
-            expected.reply
+            let mut reply = expected.reply;
+            if let Ok(value) = &mut reply {
+                // Resolve only an explicit fixture placeholder. Missing, null
+                // and mismatched labels remain untouched for denial tests.
+                if value
+                    .pointer("/configuration/labels/ga4_mcp_execution")
+                    .and_then(Value::as_str)
+                    == Some("fixture-paid-correlation")
+                {
+                    assert!(request.url().path().contains("/jobs/"));
+                    let correlation = self
+                        .paid_correlation
+                        .as_deref()
+                        .expect("paid_correlation must be set by a prior paid submission step");
+                    value["configuration"]["labels"]["ga4_mcp_execution"] = json!(correlation);
+                }
+            }
+            reply
         }
     }
 
@@ -1107,7 +1139,7 @@ mod tests {
             "GET",
             "/bigquery/v2/projects/billing-fixture/jobs/job_1",
             None,
-            json!({"jobReference":reference,"status":{"state":"DONE"}}),
+            json!({"jobReference":reference,"status":{"state":"DONE"},"configuration":{"labels":{"ga4_mcp_execution":"fixture-paid-correlation"}}}),
         ));
         steps.push(step(
             "GET",
@@ -1127,6 +1159,38 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn provider_fixture_rejects_unbound_terminal_job_before_returning_rows() {
+        let reference = json!({"jobId":"job_1","projectId":"billing-fixture","location":"US"});
+        for label in [
+            None,
+            Some(Value::Null),
+            Some(json!(42)),
+            Some(json!("wrong")),
+        ] {
+            let mut steps = provider_fixture(json!({"totalBytesProcessed":"1"}));
+            steps.push(step(
+                "POST",
+                "/bigquery/v2/projects/billing-fixture/queries",
+                Some(false),
+                json!({"jobReference":reference,"jobComplete":true,"schema":{"fields":[{"name":"event_date"},{"name":"observed_sessions"}]},"rows":[{"f":[{"v":"20261101"},{"v":"42"}]}],"pageToken":"next"}),
+            ));
+            let mut status = json!({"jobReference":reference,"status":{"state":"DONE"}});
+            if let Some(label) = label {
+                status["configuration"] = json!({"labels":{"ga4_mcp_execution":label}});
+            }
+            steps.push(step(
+                "GET",
+                "/bigquery/v2/projects/billing-fixture/jobs/job_1",
+                None,
+                status,
+            ));
+            // No continuation or replacement submission is permitted.
+            let error = query_fixture(steps).await.unwrap_err();
+            assert_eq!(error.code(), "BIGQUERY_EXECUTION_UNCONFIRMED");
+        }
+    }
+
+    #[tokio::test]
     async fn provider_fixture_rejects_inconsistent_result_counts() {
         let reference = json!({"jobId":"job_1","projectId":"billing-fixture","location":"US"});
         for count in [json!("0"), json!("2"), json!("501"), json!(1), Value::Null] {
@@ -1141,7 +1205,7 @@ mod tests {
                 "GET",
                 "/bigquery/v2/projects/billing-fixture/jobs/job_1",
                 None,
-                json!({"jobReference":reference,"status":{"state":"DONE"}}),
+                json!({"jobReference":reference,"status":{"state":"DONE"},"configuration":{"labels":{"ga4_mcp_execution":"fixture-paid-correlation"}}}),
             ));
             let error = query_fixture(steps).await.unwrap_err();
             assert_eq!(error.code(), "BIGQUERY_EXECUTION_UNCONFIRMED");
@@ -1200,7 +1264,7 @@ mod tests {
                         "GET",
                         "/bigquery/v2/projects/billing-fixture/jobs/job_1",
                         None,
-                        json!({"jobReference":reference,"status":{"state":"DONE"}}),
+                        json!({"jobReference":reference,"status":{"state":"DONE"},"configuration":{"labels":{"ga4_mcp_execution":"fixture-paid-correlation"}}}),
                     ));
                 }
                 let mut page =
@@ -1264,7 +1328,7 @@ mod tests {
             "GET",
             "/bigquery/v2/projects/billing-fixture/jobs/job_1",
             None,
-            json!({"jobReference":reference,"status":{"state":"DONE"}}),
+            json!({"jobReference":reference,"status":{"state":"DONE"},"configuration":{"labels":{"ga4_mcp_execution":"fixture-paid-correlation"}}}),
         ));
         steps.push(step(
             "GET",
@@ -1703,7 +1767,7 @@ mod tests {
                 "GET",
                 "/bigquery/v2/projects/billing-fixture/jobs/job_1",
                 None,
-                json!({"jobReference":reference,"status":{"state":"DONE"}}),
+                json!({"jobReference":reference,"status":{"state":"DONE"},"configuration":{"labels":{"ga4_mcp_execution":"fixture-paid-correlation"}}}),
             ));
             let error = query_fixture(steps).await.unwrap_err();
             assert_eq!(error.code(), "BIGQUERY_EXECUTION_UNCONFIRMED");
