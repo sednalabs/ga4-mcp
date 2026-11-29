@@ -406,8 +406,33 @@ async fn print_doctor(settings: &Settings, args: &AuthDoctorArgs) -> Result<()> 
 }
 
 async fn build_auth_report(settings: &Settings, verify_token: bool) -> AuthReport {
-    let detection = detect_credentials(settings.shared_adc);
-    let client = AnalyticsApiClient::from_settings_for_config_probe(settings).await;
+    build_auth_report_with_detection(
+        settings,
+        verify_token,
+        detect_credentials(settings.shared_adc),
+    )
+    .await
+}
+
+async fn build_auth_report_with_detection(
+    settings: &Settings,
+    verify_token: bool,
+    detection: CredentialDetection,
+) -> AuthReport {
+    let request_only = settings.upstream_token_source == UpstreamTokenSource::RequestHeader;
+    let credential_material_detected =
+        credential_material_detected(&detection) || settings_credential_material_detected(settings);
+    // Hosted runtime configuration validity is independent of optional local credentials.
+    let request_runtime_valid = if request_only {
+        AnalyticsApiClient::from_settings(settings).await.is_ok()
+    } else {
+        false
+    };
+    let client = if request_only && !credential_material_detected && !verify_token {
+        AnalyticsApiClient::from_settings(settings).await
+    } else {
+        AnalyticsApiClient::from_settings_for_config_probe(settings).await
+    };
     let mut detected_auth_source = None;
     let mut detected_quota_project = settings.quota_project.clone();
     let verification = match client {
@@ -432,12 +457,20 @@ async fn build_auth_report(settings: &Settings, verify_token: bool) -> AuthRepor
                 VerificationReport::NotChecked
             }
         }
+        Err(err) if request_runtime_valid => {
+            detected_auth_source = Some(AuthSource::RequestHeaderOnly);
+            VerificationReport::Failed {
+                error: format!(
+                    "Local credential probe: {}",
+                    redact_secret_text(&err.to_string())
+                ),
+                hint: None,
+            }
+        }
         Err(err) => VerificationReport::ConfigError {
             error: redact_secret_text(&err.to_string()),
         },
     };
-    let credential_material_detected =
-        credential_material_detected(&detection) || settings_credential_material_detected(settings);
     let explicit_credential_needs_repair =
         explicit_credential_config_needs_repair(settings, &detection);
     let auth_source = visible_auth_source(
@@ -446,12 +479,23 @@ async fn build_auth_report(settings: &Settings, verify_token: bool) -> AuthRepor
         &verification,
     );
     let auth_source_candidate = detected_auth_source.map(|source| source.as_str().to_string());
-    let config_valid = auth_source.is_some()
-        && !explicit_credential_needs_repair
-        && !matches!(verification, VerificationReport::ConfigError { .. });
+    let config_valid = if request_only {
+        request_runtime_valid
+    } else {
+        auth_source.is_some()
+            && !explicit_credential_needs_repair
+            && !matches!(verification, VerificationReport::ConfigError { .. })
+    };
     let quota_project = effective_quota_project(settings, detected_quota_project.as_deref());
     let ready = report_ready(settings, &verification, config_valid);
-    let next_steps = next_steps(settings, &detection, &verification, verify_token);
+    let mut next_steps = next_steps(settings, &detection, &verification, verify_token);
+    if request_only {
+        next_steps.insert(
+            0,
+            "Hosted requests require their own Google access token; local diagnostics do not verify it."
+                .to_string(),
+        );
+    }
 
     AuthReport {
         server: "ga4-mcp",
@@ -1457,6 +1501,64 @@ mod tests {
             ),
             None
         );
+    }
+
+    fn no_local_credentials() -> CredentialDetection {
+        CredentialDetection {
+            gcloud_available: false,
+            gcloud_version: None,
+            adc_file: FilePresence {
+                path: None,
+                present: false,
+            },
+            env: EnvPresence {
+                google_application_credentials: false,
+                oauth_client_secret_json: false,
+                oauth_refresh_token: false,
+                quota_project: false,
+                shared_adc: false,
+                cloudsdk_config: false,
+            },
+        }
+    }
+
+    #[tokio::test]
+    async fn request_only_status_does_not_require_local_credentials() {
+        let mut settings = test_settings(DEFAULT_ANALYTICS_SCOPE);
+        settings.upstream_token_source = UpstreamTokenSource::RequestHeader;
+        let report =
+            build_auth_report_with_detection(&settings, false, no_local_credentials()).await;
+        assert!(report.config_valid);
+        assert!(!report.ready);
+        assert!(!report.credential_material_detected);
+        assert_eq!(report.auth_source.as_deref(), Some("request_header_only"));
+        assert!(matches!(report.verification, VerificationReport::NotChecked));
+    }
+
+    #[tokio::test]
+    async fn request_only_broken_local_probe_does_not_invalidate_runtime() {
+        let mut settings = test_settings(DEFAULT_ANALYTICS_SCOPE);
+        settings.upstream_token_source = UpstreamTokenSource::RequestHeader;
+        let absent = std::env::temp_dir().join(uuid::Uuid::new_v4().to_string());
+        settings.oauth_client_secret_json = Some(absent.to_string_lossy().into_owned());
+        settings.oauth_refresh_token = Some("offline-fixture-only".to_string());
+
+        let report = build_auth_report_with_detection(&settings, true, no_local_credentials()).await;
+        assert!(report.config_valid);
+        assert!(!report.ready);
+        assert!(matches!(
+            report.verification,
+            VerificationReport::Failed { .. }
+        ));
+
+        settings.upstream_token_source = UpstreamTokenSource::Config;
+        let report = build_auth_report_with_detection(&settings, true, no_local_credentials()).await;
+        assert!(!report.config_valid);
+        assert!(!report.ready);
+        assert!(matches!(
+            report.verification,
+            VerificationReport::ConfigError { .. }
+        ));
     }
 
     fn test_settings(scope: &str) -> Settings {
