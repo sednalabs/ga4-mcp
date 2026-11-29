@@ -1532,7 +1532,10 @@ mod tests {
         assert!(!report.ready);
         assert!(!report.credential_material_detected);
         assert_eq!(report.auth_source.as_deref(), Some("request_header_only"));
-        assert!(matches!(report.verification, VerificationReport::NotChecked));
+        assert!(matches!(
+            report.verification,
+            VerificationReport::NotChecked
+        ));
     }
 
     #[tokio::test]
@@ -1543,7 +1546,8 @@ mod tests {
         settings.oauth_client_secret_json = Some(absent.to_string_lossy().into_owned());
         settings.oauth_refresh_token = Some("offline-fixture-only".to_string());
 
-        let report = build_auth_report_with_detection(&settings, true, no_local_credentials()).await;
+        let report =
+            build_auth_report_with_detection(&settings, true, no_local_credentials()).await;
         assert!(report.config_valid);
         assert!(!report.ready);
         assert!(matches!(
@@ -1552,7 +1556,8 @@ mod tests {
         ));
 
         settings.upstream_token_source = UpstreamTokenSource::Config;
-        let report = build_auth_report_with_detection(&settings, true, no_local_credentials()).await;
+        let report =
+            build_auth_report_with_detection(&settings, true, no_local_credentials()).await;
         assert!(!report.config_valid);
         assert!(!report.ready);
         assert!(matches!(
