@@ -459,19 +459,22 @@ impl BigQueryExportClient {
         // Bound the entire paid phase, not merely each individual HTTP call.
         // Dropping the local future is NOT remote cancellation and may incur cost.
         let (body, correlation) = self.paid_request_body(&plan);
-        tokio::time::timeout(
+        match tokio::time::timeout(
             paid_deadline,
             self.execute_verified(plan, token, url, output, body, &correlation),
         )
         .await
-        .map_err(|_| AnalyticsError::BigQueryExecutionUnconfirmed {
-            status: None,
-            correlation: correlation.clone(),
-        })?
-        .map_err(|error| AnalyticsError::BigQueryExecutionUnconfirmed {
-            status: error.status_code(),
-            correlation,
-        })
+        {
+            Ok(Ok(value)) => Ok(value),
+            Ok(Err(error)) => Err(AnalyticsError::BigQueryExecutionUnconfirmed {
+                status: error.status_code(),
+                correlation,
+            }),
+            Err(_) => Err(AnalyticsError::BigQueryExecutionUnconfirmed {
+                status: None,
+                correlation,
+            }),
+        }
     }
 
     async fn prepare_query(
@@ -1484,10 +1487,7 @@ mod tests {
                 assert_eq!(payload["error"]["status_code"], status);
                 assert_eq!(payload["error"]["detail"], "retry_safe=false");
                 let message = payload["error"]["message"].as_str().unwrap();
-                let correlation = message
-                    .rsplit_once("execution correlation: ")
-                    .unwrap()
-                    .1;
+                let correlation = message.rsplit_once("execution correlation: ").unwrap().1;
                 assert_eq!(correlation.len(), 32);
                 assert_eq!(
                     uuid::Uuid::parse_str(correlation).unwrap().get_version(),
