@@ -657,8 +657,9 @@ impl BigQueryExportClient {
         output["rows"] = json!(rows);
         output["columns"] = json!(plan.columns);
         output["execution_correlation"] = json!(correlation);
-        output["remote_cancellation"] =
-            json!("read-only scope cannot cancel jobs; 25-second server job timeout is best effort");
+        output["remote_cancellation"] = json!(
+            "read-only scope cannot cancel jobs; 25-second server job timeout is best effort"
+        );
         Ok(output)
     }
 }
@@ -966,7 +967,10 @@ mod tests {
                 } else {
                     let label = body["labels"]["ga4_mcp_execution"].as_str().unwrap();
                     assert_eq!(label.len(), 32);
-                    assert_eq!(uuid::Uuid::parse_str(label).unwrap().get_version_num(), 4);
+                    assert_eq!(
+                        uuid::Uuid::parse_str(label).unwrap().get_version(),
+                        Some(uuid::Version::Random)
+                    );
                     assert_eq!(body["labels"].as_object().unwrap().len(), 1);
                 }
                 assert_eq!(
