@@ -249,6 +249,29 @@ set_env_value() {
   chmod 600 "$file"
 }
 
+# Validate the local-only posture before creating or refreshing credentials.
+bind_addr=""
+auth_enabled=""
+allow_non_loopback=""
+if [[ -f "$ENV_FILE" ]]; then
+  bind_addr="$(env_value GA4_MCP_BIND_ADDR "$ENV_FILE")"
+  auth_enabled="$(env_value GA4_MCP_AUTH_ENABLED "$ENV_FILE")"
+  allow_non_loopback="$(env_value GA4_MCP_ALLOW_NON_LOOPBACK "$ENV_FILE")"
+fi
+bind_addr="${bind_addr:-127.0.0.1:9420}"
+auth_enabled="${auth_enabled:-0}"
+
+if ! is_loopback_bind "$bind_addr"; then
+  die "refusing to enable server-side credential fallback for non-loopback bind '$bind_addr'"
+fi
+case "$(printf '%s' "$allow_non_loopback" | LC_ALL=C tr '[:upper:]' '[:lower:]')" in
+  1|true|yes|on) die "refusing server-side credential fallback with GA4_MCP_ALLOW_NON_LOOPBACK enabled" ;;
+esac
+google_header="authorization"
+case "$(printf '%s' "$auth_enabled" | LC_ALL=C tr '[:upper:]' '[:lower:]')" in
+  1|true|yes|on) google_header="x-google-access-token" ;;
+esac
+
 if [[ "$RUN_LOGIN" -eq 1 ]]; then
   if [[ -n "$CLIENT_ID_FILE" && "$SHARED_ADC" -eq 0 ]]; then
     [[ -f "$CLIENT_ID_FILE" ]] || die "OAuth client JSON not found: $CLIENT_ID_FILE"
@@ -320,22 +343,6 @@ if [[ ! -f "$ENV_FILE" ]]; then
 fi
 chmod 600 "$ENV_FILE"
 
-bind_addr="$(env_value GA4_MCP_BIND_ADDR "$ENV_FILE")"
-auth_enabled="$(env_value GA4_MCP_AUTH_ENABLED "$ENV_FILE")"
-bind_addr="${bind_addr:-127.0.0.1:9420}"
-auth_enabled="${auth_enabled:-0}"
-
-if ! is_loopback_bind "$bind_addr"; then
-  die "refusing to enable server-side credential fallback for non-loopback bind '$bind_addr'"
-fi
-allow_non_loopback="$(env_value GA4_MCP_ALLOW_NON_LOOPBACK "$ENV_FILE")"
-case "${allow_non_loopback,,}" in
-  1|true|yes|on) die "refusing server-side credential fallback with GA4_MCP_ALLOW_NON_LOOPBACK enabled" ;;
-esac
-google_header="authorization"
-case "${auth_enabled,,}" in
-  1|true|yes|on) google_header="x-google-access-token" ;;
-esac
 
 backup="${ENV_FILE}.bak.$(date +%Y%m%d%H%M%S)"
 cp "$ENV_FILE" "$backup"
