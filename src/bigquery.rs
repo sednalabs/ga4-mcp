@@ -1014,8 +1014,11 @@ mod tests {
                     == Some("fixture-paid-correlation")
                 {
                     assert!(request.url().path().contains("/jobs/"));
-                    value["configuration"]["labels"]["ga4_mcp_execution"] =
-                        json!(self.paid_correlation.as_deref().unwrap());
+                    let correlation = self
+                        .paid_correlation
+                        .as_deref()
+                        .expect("paid_correlation must be set by a prior paid submission step");
+                    value["configuration"]["labels"]["ga4_mcp_execution"] = json!(correlation);
                 }
             }
             reply
