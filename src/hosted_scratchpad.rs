@@ -1429,6 +1429,148 @@ mod tests {
         assert_eq!(forbidden["ok"], false);
         assert_eq!(report_calls.load(Ordering::SeqCst), 6);
 
+        // A separate HTTPS reverse proxy re-encrypts each request to one of
+        // the two real listeners. This is a bounded test fixture, not a
+        // production proxy implementation or shared-state deployment.
+        let proxy_client = Client::builder()
+            .no_proxy()
+            .https_only(true)
+            .http1_only()
+            .tls_certs_only([reqwest::Certificate::from_pem(TLS_CA.as_bytes()).unwrap()])
+            .redirect(reqwest::redirect::Policy::none())
+            .retry(reqwest::retry::never())
+            .timeout(Duration::from_secs(10))
+            .build()
+            .unwrap();
+        let upstreams = [read_replicas[0].0.clone(), read_replicas[1].0.clone()];
+        let proxy_calls = Arc::new(AtomicUsize::new(0));
+        let proxy_counter = proxy_calls.clone();
+        let proxy = Router::new().route(
+            "/mcp",
+            post(move |request: axum::extract::Request| {
+                let client = proxy_client.clone();
+                let upstream = upstreams[proxy_counter.fetch_add(1, Ordering::SeqCst) % 2].clone();
+                async move {
+                    let (parts, body) = request.into_parts();
+                    let body = axum::body::to_bytes(body, 64 * 1024).await.unwrap();
+                    let mut forwarded = client.post(upstream).body(body);
+                    // Preserve duplicate security headers instead of silently
+                    // collapsing them into a single credential at the proxy.
+                    for name in [
+                        "host",
+                        "authorization",
+                        "x-google-token",
+                        "accept",
+                        "content-type",
+                        "mcp-protocol-version",
+                        "mcp-method",
+                        "mcp-name",
+                        "mcp-session-id",
+                        "x-forwarded-host",
+                        "x-forwarded-for",
+                    ] {
+                        for value in parts.headers.get_all(name).iter() {
+                            forwarded = forwarded.header(name, value.clone());
+                        }
+                    }
+                    let Ok(upstream) = forwarded.send().await else {
+                        return StatusCode::BAD_GATEWAY.into_response();
+                    };
+                    let mut response = axum::response::Response::builder().status(upstream.status());
+                    for name in ["content-type", "www-authenticate", "mcp-session-id"] {
+                        for value in upstream.headers().get_all(name).iter() {
+                            response = response.header(name, value.clone());
+                        }
+                    }
+                    response
+                        .body(axum::body::Body::from(upstream.bytes().await.unwrap()))
+                        .unwrap()
+                }
+            }),
+        );
+        let (proxy_endpoint, proxy_task) = serve_tls(proxy).await;
+        for (token, google, expected, forbidden) in [
+            (a.clone(), "fixture-google-a", "only-a", "only-b"),
+            (read_b.clone(), "fixture-google-b", "only-b", "only-a"),
+        ] {
+            let result = payload(
+                call_at(
+                    &proxy_endpoint,
+                    token,
+                    google,
+                    "run_report",
+                    report_args.clone(),
+                )
+                .header("x-forwarded-for", "203.0.113.7"),
+            )
+            .await;
+            assert_eq!(result["ok"], true, "{result}");
+            assert!(result["data"].to_string().contains(expected));
+            assert!(!result["data"].to_string().contains(forbidden));
+        }
+        assert_eq!(report_calls.load(Ordering::SeqCst), 8);
+
+        let denied_host = call_at(
+            &proxy_endpoint,
+            a.clone(),
+            "fixture-google-a",
+            "run_report",
+            report_args.clone(),
+        )
+        .header("host", "untrusted.fixture.test")
+        .header("x-forwarded-host", "127.0.0.1")
+        .send()
+        .await
+        .unwrap();
+        assert_eq!(
+            denied_host.status(),
+            mcp_toolkit_http::host::HostValidationError::NotAllowed.status_code()
+        );
+
+        let mut missing = call_at(
+            &proxy_endpoint,
+            a.clone(),
+            "fixture-google-a",
+            "run_report",
+            report_args.clone(),
+        )
+        .build()
+        .unwrap();
+        missing.headers_mut().remove("x-google-token");
+        let response = http.execute(missing).await.unwrap();
+        assert_eq!(response.status(), StatusCode::OK);
+        let envelope: Value = response.json().await.unwrap();
+        assert_eq!(envelope["result"]["structuredContent"]["ok"], false);
+        let duplicate = payload(
+            call_at(
+                &proxy_endpoint,
+                a.clone(),
+                "fixture-google-a",
+                "run_report",
+                report_args.clone(),
+            )
+            .header("x-google-token", "fixture-google-b"),
+        )
+        .await;
+        assert_eq!(duplicate["ok"], false);
+        let denied = call_at(
+            &proxy_endpoint,
+            signed_token("mcp-a", "wrong:scope"),
+            "fixture-google-a",
+            "run_report",
+            report_args.clone(),
+        )
+        .send()
+        .await
+        .unwrap();
+        assert!(matches!(
+            denied.status(),
+            StatusCode::UNAUTHORIZED | StatusCode::FORBIDDEN
+        ));
+        assert_eq!(proxy_calls.load(Ordering::SeqCst), 6);
+        assert_eq!(report_calls.load(Ordering::SeqCst), 8);
+        proxy_task.abort();
+
         read_replicas[0].1.abort();
         let after_replica_shutdown = payload(call_at(
             read_endpoint,
@@ -1444,7 +1586,7 @@ mod tests {
                 .to_string()
                 .contains("only-b")
         );
-        assert_eq!(report_calls.load(Ordering::SeqCst), 7);
+        assert_eq!(report_calls.load(Ordering::SeqCst), 9);
         read_replicas[1].1.abort();
         provider_task.abort();
         jwks_task.abort();
