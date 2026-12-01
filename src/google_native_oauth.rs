@@ -19,7 +19,7 @@ use mcp_toolkit_auth::native_oauth::{
 use mcp_toolkit_auth::upstream_oauth::{
     GoogleOAuthClientKind, OAuthAuthorizationOptions, OAuthClientConfig, OAuthTokenSet,
     PendingOAuthAuthorization, SecretString, google_oauth_client_from_slice,
-    prepare_oidc_authorization,
+    prepare_oidc_authorization, validate_strict_access_token_response,
 };
 
 const GOOGLE_ISSUER: &str = "https://accounts.google.com";
@@ -108,37 +108,15 @@ impl GoogleNativeLogin {
 fn admit_provider_tokens(
     tokens: OAuthTokenSet,
 ) -> Result<GoogleNativeCredentials, NativeOAuthError> {
-    // Require an explicit exact scope response: neither omitted scope nor
-    // an unexpectedly elevated grant can authorize this read-only adapter.
-    let scope = tokens
-        .scope
-        .as_deref()
-        .ok_or(NativeOAuthError::InvalidGrant)?;
-    let granted: BTreeSet<_> = scope.split_whitespace().collect();
-    let expected = BTreeSet::from(["openid", GOOGLE_READ_SCOPE]);
-    if granted != expected
-        || !tokens
-            .token_type
-            .as_deref()
-            .is_some_and(|kind| kind.eq_ignore_ascii_case("Bearer"))
-    {
-        return Err(NativeOAuthError::InvalidGrant);
-    }
-    let access_token = tokens
-        .access_token
-        .filter(|token| {
-            !token.is_empty()
-                && !token
-                    .expose_secret()
-                    .chars()
-                    .any(|c| c.is_whitespace() || c.is_control())
-        })
-        .ok_or(NativeOAuthError::InvalidGrant)?;
-    let ttl = tokens
-        .expires_in
-        .map(Duration::from_secs)
-        .filter(|ttl| !ttl.is_zero() && *ttl <= MAX_PROVIDER_ACCESS_TTL)
-        .ok_or(NativeOAuthError::InvalidGrant)?;
+    // Use the same strict authority policy for initial admission and future
+    // refresh handling. No provider error or credential is exposed.
+    let ttl = validate_strict_access_token_response(
+        &tokens,
+        &provider_scopes(),
+        MAX_PROVIDER_ACCESS_TTL,
+    )
+    .map_err(|_| NativeOAuthError::InvalidGrant)?;
+    let access_token = tokens.access_token.ok_or(NativeOAuthError::InvalidGrant)?;
     let expires = Instant::now()
         .checked_add(ttl)
         .ok_or(NativeOAuthError::InvalidGrant)?;
@@ -275,6 +253,15 @@ mod tests {
         assert!(admit_provider_tokens(tokens).is_err());
         let mut tokens = fixture_tokens();
         tokens.access_token = Some(SecretString::new("invalid token"));
+        assert!(admit_provider_tokens(tokens).is_err());
+        let mut tokens = fixture_tokens();
+        tokens.access_token = Some(SecretString::new("invalid-é"));
+        assert!(admit_provider_tokens(tokens).is_err());
+        let mut tokens = fixture_tokens();
+        tokens.refresh_token = Some(SecretString::new("invalid rotation"));
+        assert!(admit_provider_tokens(tokens).is_err());
+        let mut tokens = fixture_tokens();
+        tokens.expires_in = Some(3601);
         assert!(admit_provider_tokens(tokens).is_err());
     }
 
