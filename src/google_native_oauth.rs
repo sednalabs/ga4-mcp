@@ -72,8 +72,8 @@ impl GoogleNativeLogin {
     pub fn from_client_json(bytes: &[u8], callback: &str) -> Result<Self, NativeOAuthError> {
         let client = google_oauth_client_from_slice(bytes)
             .map_err(|_| NativeOAuthError::InvalidConfiguration)?;
-        let url = reqwest::Url::parse(callback)
-            .map_err(|_| NativeOAuthError::InvalidConfiguration)?;
+        let url =
+            reqwest::Url::parse(callback).map_err(|_| NativeOAuthError::InvalidConfiguration)?;
         if client.kind() != Some(GoogleOAuthClientKind::Web)
             || !client.client_secret_present()
             || !client.redirect_uris().iter().any(|uri| uri == callback)
@@ -105,7 +105,9 @@ impl GoogleNativeLogin {
     }
 }
 
-fn admit_provider_tokens(tokens: OAuthTokenSet) -> Result<GoogleNativeCredentials, NativeOAuthError> {
+fn admit_provider_tokens(
+    tokens: OAuthTokenSet,
+) -> Result<GoogleNativeCredentials, NativeOAuthError> {
     // Require an explicit exact scope response: neither omitted scope nor
     // an unexpectedly elevated grant can authorize this read-only adapter.
     let scope = tokens
@@ -235,12 +237,13 @@ mod tests {
             BTreeSet::from(["openid", GOOGLE_READ_SCOPE])
         );
         assert!(
-            login.prepare(
-                &transaction,
-                "fixture-client",
-                &BTreeSet::from(["ga4:write".to_owned()])
-            )
-            .is_err()
+            login
+                .prepare(
+                    &transaction,
+                    "fixture-client",
+                    &BTreeSet::from(["ga4:write".to_owned()])
+                )
+                .is_err()
         );
         assert!(
             GoogleNativeLogin::from_client_json(
