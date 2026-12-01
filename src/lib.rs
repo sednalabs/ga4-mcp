@@ -23,6 +23,7 @@ pub mod config;
 pub mod contract;
 pub mod error;
 pub mod ga_client;
+pub mod google_native_oauth;
 mod hosted_scratchpad;
 pub mod http_config;
 pub mod http_runtime;
