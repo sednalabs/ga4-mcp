@@ -17,10 +17,10 @@ use mcp_toolkit_auth::native_oauth::{
     endpoints::browser::{ApprovedOidcLogin, NativeOidcBrowserLogin},
 };
 use mcp_toolkit_auth::upstream_oauth::{
-    GoogleOAuthClientKind, OAuthAuthorizationOptions, OAuthClientConfig, OAuthTokenSet,
-    OAuthRefreshConfig, PendingOAuthAuthorization, RefreshTokenProvider, SecretString,
-    google_oauth_client_from_slice,
-    prepare_oidc_authorization, validate_strict_access_token_response,
+    GoogleOAuthClientKind, OAuthAuthorizationOptions, OAuthClientConfig, OAuthRefreshConfig,
+    OAuthTokenSet, PendingOAuthAuthorization, RefreshTokenProvider, SecretString,
+    google_oauth_client_from_slice, prepare_oidc_authorization,
+    validate_strict_access_token_response,
 };
 
 const GOOGLE_ISSUER: &str = "https://accounts.google.com";
@@ -141,8 +141,8 @@ fn admit_provider_tokens(
     let config = OAuthRefreshConfig::new(client.clone(), refresh_token, provider_scopes())
         .map_err(|_| NativeOAuthError::InvalidGrant)?
         .with_strict_access_token_response(MAX_PROVIDER_ACCESS_TTL);
-    let provider = RefreshTokenProvider::new(config)
-        .map_err(|_| NativeOAuthError::InvalidConfiguration)?;
+    let provider =
+        RefreshTokenProvider::new(config).map_err(|_| NativeOAuthError::InvalidConfiguration)?;
     let expires = Instant::now()
         .checked_add(MAX_LOCAL_GRANT_TTL)
         .ok_or(NativeOAuthError::InvalidGrant)?;
@@ -265,7 +265,9 @@ mod tests {
     #[test]
     fn rejects_missing_elevated_or_invalid_provider_authority() {
         let login = GoogleNativeLogin::from_client_json(CLIENT, CALLBACK).expect("web fixture");
-        let admit = |tokens| admit_provider_tokens(&login.client, "fixture-subject".to_owned(), tokens);
+        let admit = |tokens| {
+            admit_provider_tokens(&login.client, "fixture-subject".to_owned(), tokens)
+        };
         let mut tokens = fixture_tokens();
         tokens.scope = None;
         assert!(admit(tokens).is_err());
@@ -311,9 +313,21 @@ mod tests {
         async fn exchange(Form(form): Form<HashMap<String, String>>) -> Json<serde_json::Value> {
             let refresh = form.get("refresh_token").map(String::as_str);
             let (access, rotation, scope) = match refresh {
-                Some("fixture-refresh-token") => ("first-access", "first-rotated", provider_scopes().join(" ")),
-                Some("first-rotated") => ("first-next", "first-rotated", provider_scopes().join(" ")),
-                Some("second-refresh") => ("second-access", "second-rotated", provider_scopes().join(" ")),
+                Some("fixture-refresh-token") => (
+                    "first-access",
+                    "first-rotated",
+                    provider_scopes().join(" "),
+                ),
+                Some("first-rotated") => (
+                    "first-next",
+                    "first-rotated",
+                    provider_scopes().join(" "),
+                ),
+                Some("second-refresh") => (
+                    "second-access",
+                    "second-rotated",
+                    provider_scopes().join(" "),
+                ),
                 _ => ("denied", "invalid", "ga4:write".to_owned()),
             };
             Json(serde_json::json!({
@@ -350,15 +364,27 @@ mod tests {
         assert_eq!(first.subject(), "first-subject");
         assert_eq!(second.subject(), "second-subject");
         assert_eq!(
-            first.access_token().await.expect("first token").expose_secret(),
+            first
+                .access_token()
+                .await
+                .expect("first token")
+                .expose_secret(),
             "first-access"
         );
         assert_eq!(
-            second.access_token().await.expect("second token").expose_secret(),
+            second
+                .access_token()
+                .await
+                .expect("second token")
+                .expose_secret(),
             "second-access"
         );
         assert_eq!(
-            first.access_token().await.expect("rotated token").expose_secret(),
+            first
+                .access_token()
+                .await
+                .expect("rotated token")
+                .expose_secret(),
             "first-next"
         );
         second.expires = Instant::now();
