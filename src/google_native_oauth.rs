@@ -1,9 +1,9 @@
 //! Google-specific authority admission for the toolkit native OIDC browser flow.
 //!
 //! This adapter is deliberately not mounted by the production HTTP runtime.
-//! It admits only GA4 read-only grants and retains a short-lived provider access
-//! token per grant. Refresh, request dispatch and deployment qualification must
-//! be completed before hosted activation.
+//! It admits only GA4 read-only grants and keeps a bounded process-local refresh
+//! provider per grant. Request dispatch, durable revocation and deployment
+//! qualification must be completed before hosted activation.
 
 use std::{
     collections::BTreeSet,
@@ -18,7 +18,8 @@ use mcp_toolkit_auth::native_oauth::{
 };
 use mcp_toolkit_auth::upstream_oauth::{
     GoogleOAuthClientKind, OAuthAuthorizationOptions, OAuthClientConfig, OAuthTokenSet,
-    PendingOAuthAuthorization, SecretString, google_oauth_client_from_slice,
+    OAuthRefreshConfig, PendingOAuthAuthorization, RefreshTokenProvider, SecretString,
+    google_oauth_client_from_slice,
     prepare_oidc_authorization, validate_strict_access_token_response,
 };
 
@@ -26,6 +27,8 @@ const GOOGLE_ISSUER: &str = "https://accounts.google.com";
 const GOOGLE_READ_SCOPE: &str = "https://www.googleapis.com/auth/analytics.readonly";
 const MCP_READ_SCOPE: &str = "ga4:read";
 const MAX_PROVIDER_ACCESS_TTL: Duration = Duration::from_secs(3600);
+// This is a local custody ceiling, not a claim about Google's refresh expiry.
+const MAX_LOCAL_GRANT_TTL: Duration = Duration::from_secs(3600);
 
 /// Provider-specific, process-local login adapter. No ADC or shared credential
 /// fallback is available through this type.
@@ -34,23 +37,38 @@ pub struct GoogleNativeLogin {
     callback: String,
 }
 
-/// Access authority from one verified Google OIDC exchange.
-/// Not serializable or printable; expiry never extends locally.
+/// Process-local authority from one verified Google OIDC exchange.
+/// Never serialized or shared across grants. Initial access tokens are not
+/// reused: the consent step may occur after the provider exchange.
 pub struct GoogleNativeCredentials {
-    access_token: SecretString,
+    subject: String,
+    provider: RefreshTokenProvider,
     expires: Instant,
 }
 
 impl GoogleNativeCredentials {
-    /// Return the short-lived provider token while it is current.
+    /// Stable Google subject from the verified, pinned issuer.
+    pub fn subject(&self) -> &str {
+        &self.subject
+    }
+
+    /// Obtain provider authority from this grant only.
     ///
     /// # Errors
-    /// Expired credentials require reauthorization; there is no fallback.
-    pub fn access_token(&self) -> Result<&SecretString, NativeOAuthError> {
+    /// Expiry or upstream refresh failure denies the request; no fallback.
+    pub async fn access_token(&self) -> Result<SecretString, NativeOAuthError> {
         if Instant::now() >= self.expires {
             return Err(NativeOAuthError::InvalidGrant);
         }
-        Ok(&self.access_token)
+        let token = self
+            .provider
+            .access_token()
+            .await
+            .map_err(|_| NativeOAuthError::InvalidGrant)?;
+        if Instant::now() >= self.expires {
+            return Err(NativeOAuthError::InvalidGrant);
+        }
+        Ok(token)
     }
 }
 
@@ -106,21 +124,31 @@ impl GoogleNativeLogin {
 }
 
 fn admit_provider_tokens(
+    client: &OAuthClientConfig,
+    subject: String,
     tokens: OAuthTokenSet,
 ) -> Result<GoogleNativeCredentials, NativeOAuthError> {
-    // Use the same strict authority policy for initial admission and future
-    // refresh handling. No provider error or credential is exposed.
-    let ttl =
-        validate_strict_access_token_response(&tokens, &provider_scopes(), MAX_PROVIDER_ACCESS_TTL)
-            .map_err(|_| NativeOAuthError::InvalidGrant)?;
-    let access_token = tokens.access_token.ok_or(NativeOAuthError::InvalidGrant)?;
+    validate_strict_access_token_response(&tokens, &provider_scopes(), MAX_PROVIDER_ACCESS_TTL)
+        .map_err(|_| NativeOAuthError::InvalidGrant)?;
+    if subject.trim().is_empty() || tokens.refresh_token_expires_in == Some(0) {
+        return Err(NativeOAuthError::InvalidGrant);
+    }
+    let refresh_token = tokens.refresh_token.ok_or(NativeOAuthError::InvalidGrant)?;
+    // Do not seed the cache with the initial access token: the verified
+    // exchange does not carry a conservative access-token start timestamp.
+    // The toolkit measures fresh exchanges from their start and serializes
+    // refresh/cache/rotation within this one grant.
+    let config = OAuthRefreshConfig::new(client.clone(), refresh_token, provider_scopes())
+        .map_err(|_| NativeOAuthError::InvalidGrant)?
+        .with_strict_access_token_response(MAX_PROVIDER_ACCESS_TTL);
+    let provider = RefreshTokenProvider::new(config)
+        .map_err(|_| NativeOAuthError::InvalidConfiguration)?;
     let expires = Instant::now()
-        .checked_add(ttl)
+        .checked_add(MAX_LOCAL_GRANT_TTL)
         .ok_or(NativeOAuthError::InvalidGrant)?;
-    // No refresh token is retained by this initial adapter; refresh custody
-    // requires separate qualification and cannot silently fall back to ADC.
     Ok(GoogleNativeCredentials {
-        access_token,
+        subject,
+        provider,
         expires,
     })
 }
@@ -139,7 +167,10 @@ impl NativeOidcBrowserLogin<GoogleNativeCredentials> for GoogleNativeLogin {
         prepare_oidc_authorization(
             self.client.clone(),
             provider_scopes(),
-            OAuthAuthorizationOptions::new(&self.callback).with_timeout(Duration::from_secs(300)),
+            OAuthAuthorizationOptions::new(&self.callback)
+                .with_timeout(Duration::from_secs(300))
+                .with_extra_authorization_param("access_type", "offline")
+                .with_extra_authorization_param("prompt", "consent"),
         )
         .map_err(|_| NativeOAuthError::InvalidRequest)
     }
@@ -160,7 +191,7 @@ impl NativeOidcBrowserLogin<GoogleNativeCredentials> for GoogleNativeLogin {
         }
         Ok(ApprovedOidcLogin {
             approved_scopes: requested_scopes.clone(),
-            credentials: Arc::new(admit_provider_tokens(tokens)?),
+            credentials: Arc::new(admit_provider_tokens(&self.client, subject, tokens)?),
         })
     }
 }
@@ -178,7 +209,7 @@ mod tests {
     fn fixture_tokens() -> OAuthTokenSet {
         OAuthTokenSet {
             access_token: Some(SecretString::new("fixture-provider-token")),
-            refresh_token: None,
+            refresh_token: Some(SecretString::new("fixture-refresh-token")),
             expires_in: Some(300),
             scope: Some(provider_scopes().join(" ")),
             token_type: Some("Bearer".to_owned()),
@@ -205,6 +236,8 @@ mod tests {
             Some("S256")
         );
         assert!(params.contains_key("nonce"));
+        assert_eq!(params["access_type"], "offline");
+        assert_eq!(params["prompt"], "consent");
         assert!(params.contains_key("state"));
         assert!(!url.as_str().contains(transaction.expose_secret()));
         assert_eq!(
@@ -231,53 +264,110 @@ mod tests {
 
     #[test]
     fn rejects_missing_elevated_or_invalid_provider_authority() {
+        let login = GoogleNativeLogin::from_client_json(CLIENT, CALLBACK).expect("web fixture");
+        let admit = |tokens| admit_provider_tokens(&login.client, "fixture-subject".to_owned(), tokens);
         let mut tokens = fixture_tokens();
         tokens.scope = None;
-        assert!(admit_provider_tokens(tokens).is_err());
+        assert!(admit(tokens).is_err());
         let mut tokens = fixture_tokens();
         tokens.scope = Some(format!(
             "openid {GOOGLE_READ_SCOPE} https://www.googleapis.com/auth/analytics.edit"
         ));
-        assert!(admit_provider_tokens(tokens).is_err());
+        assert!(admit(tokens).is_err());
         let mut tokens = fixture_tokens();
         tokens.scope = Some("openid".to_owned());
-        assert!(admit_provider_tokens(tokens).is_err());
+        assert!(admit(tokens).is_err());
         let mut tokens = fixture_tokens();
         tokens.token_type = Some("DPoP".to_owned());
-        assert!(admit_provider_tokens(tokens).is_err());
+        assert!(admit(tokens).is_err());
         let mut tokens = fixture_tokens();
         tokens.expires_in = Some(0);
-        assert!(admit_provider_tokens(tokens).is_err());
+        assert!(admit(tokens).is_err());
         let mut tokens = fixture_tokens();
         tokens.access_token = Some(SecretString::new("invalid token"));
-        assert!(admit_provider_tokens(tokens).is_err());
+        assert!(admit(tokens).is_err());
         let mut tokens = fixture_tokens();
         tokens.access_token = Some(SecretString::new("invalid-é"));
-        assert!(admit_provider_tokens(tokens).is_err());
+        assert!(admit(tokens).is_err());
         let mut tokens = fixture_tokens();
         tokens.refresh_token = Some(SecretString::new("invalid rotation"));
-        assert!(admit_provider_tokens(tokens).is_err());
+        assert!(admit(tokens).is_err());
         let mut tokens = fixture_tokens();
         tokens.expires_in = Some(3601);
-        assert!(admit_provider_tokens(tokens).is_err());
+        assert!(admit(tokens).is_err());
+        let mut tokens = fixture_tokens();
+        tokens.refresh_token = None;
+        assert!(admit(tokens).is_err());
+        let mut tokens = fixture_tokens();
+        tokens.refresh_token_expires_in = Some(0);
+        assert!(admit(tokens).is_err());
     }
 
-    #[test]
-    fn provider_credentials_are_independent_and_expiry_fails_closed() {
-        let first = admit_provider_tokens(fixture_tokens()).expect("first grant");
+    #[tokio::test]
+    async fn provider_credentials_refresh_and_rotate_independently() {
+        use axum::{Form, Json, Router, routing::post};
+        use std::collections::HashMap;
+
+        async fn exchange(Form(form): Form<HashMap<String, String>>) -> Json<serde_json::Value> {
+            let refresh = form.get("refresh_token").map(String::as_str);
+            let (access, rotation, scope) = match refresh {
+                Some("fixture-refresh-token") => ("first-access", "first-rotated", provider_scopes().join(" ")),
+                Some("first-rotated") => ("first-next", "first-rotated", provider_scopes().join(" ")),
+                Some("second-refresh") => ("second-access", "second-rotated", provider_scopes().join(" ")),
+                _ => ("denied", "invalid", "ga4:write".to_owned()),
+            };
+            Json(serde_json::json!({
+                "access_token": access,
+                "refresh_token": rotation,
+                "expires_in": 1,
+                "scope": scope,
+                "token_type": "Bearer"
+            }))
+        }
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("loopback bind");
+        let address = listener.local_addr().expect("loopback address");
+        let server = tokio::spawn(async move {
+            axum::serve(listener, Router::new().route("/token", post(exchange)))
+                .await
+                .expect("fixture server");
+        });
+        let client = OAuthClientConfig::new_allow_insecure_loopback(
+            "fixture-client",
+            None,
+            format!("http://{address}/auth"),
+            format!("http://{address}/token"),
+        )
+        .expect("loopback client");
+        let first = admit_provider_tokens(&client, "first-subject".to_owned(), fixture_tokens())
+            .expect("first grant");
         let mut tokens = fixture_tokens();
-        tokens.access_token = Some(SecretString::new("second-fixture-token"));
-        let mut second = admit_provider_tokens(tokens).expect("second grant");
+        tokens.refresh_token = Some(SecretString::new("second-refresh"));
+        let mut second = admit_provider_tokens(&client, "second-subject".to_owned(), tokens)
+            .expect("second grant");
+        assert_eq!(first.subject(), "first-subject");
+        assert_eq!(second.subject(), "second-subject");
         assert_eq!(
-            first.access_token().expect("first token").expose_secret(),
-            "fixture-provider-token"
+            first.access_token().await.expect("first token").expose_secret(),
+            "first-access"
         );
         assert_eq!(
-            second.access_token().expect("second token").expose_secret(),
-            "second-fixture-token"
+            second.access_token().await.expect("second token").expose_secret(),
+            "second-access"
+        );
+        assert_eq!(
+            first.access_token().await.expect("rotated token").expose_secret(),
+            "first-next"
         );
         second.expires = Instant::now();
-        assert!(second.access_token().is_err());
-        assert!(first.access_token().is_ok());
+        assert!(second.access_token().await.is_err());
+        let mut tokens = fixture_tokens();
+        tokens.refresh_token = Some(SecretString::new("unknown-refresh"));
+        let denied = admit_provider_tokens(&client, "denied-subject".to_owned(), tokens)
+            .expect("admitted fixture");
+        assert!(denied.access_token().await.is_err());
+        server.abort();
     }
 }
