@@ -110,12 +110,9 @@ fn admit_provider_tokens(
 ) -> Result<GoogleNativeCredentials, NativeOAuthError> {
     // Use the same strict authority policy for initial admission and future
     // refresh handling. No provider error or credential is exposed.
-    let ttl = validate_strict_access_token_response(
-        &tokens,
-        &provider_scopes(),
-        MAX_PROVIDER_ACCESS_TTL,
-    )
-    .map_err(|_| NativeOAuthError::InvalidGrant)?;
+    let ttl =
+        validate_strict_access_token_response(&tokens, &provider_scopes(), MAX_PROVIDER_ACCESS_TTL)
+            .map_err(|_| NativeOAuthError::InvalidGrant)?;
     let access_token = tokens.access_token.ok_or(NativeOAuthError::InvalidGrant)?;
     let expires = Instant::now()
         .checked_add(ttl)
