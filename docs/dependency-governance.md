@@ -11,7 +11,7 @@
 - `rmcp`: MCP protocol server runtime and tool macros.
 - `tokio`: async runtime for stdio + HTTP operations.
 - `reqwest`: HTTP client for Google Analytics REST APIs.
-- `gcp_auth`: ADC token provider and token caching.
+- `google-cloud-auth`: maintained Google ADC token provider and token caching, with explicit configured scopes.
 - `duckdb`: embedded analytical engine for session-scoped scratchpad workflows.
 - `serde`, `serde_json`, `schemars`: typed argument schemas + JSON contracts.
 - `thiserror`, `anyhow`: ergonomic error handling across layers.

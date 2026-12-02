@@ -11,7 +11,7 @@ use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
-use gcp_auth::TokenProvider;
+use google_cloud_auth::credentials::{AccessTokenCredentials, Builder};
 use mcp_toolkit_auth::upstream_oauth::{
     RefreshTokenProvider, UpstreamOAuthError, google_authorized_user_adc_from_file,
 };
@@ -272,7 +272,7 @@ pub struct AnalyticsApiClient {
     auth_mode: UpstreamAuthMode,
     token_source: UpstreamTokenSource,
     token_header: Arc<str>,
-    token_provider: Arc<OnceCell<Arc<dyn TokenProvider>>>,
+    token_provider: Arc<OnceCell<Arc<AccessTokenCredentials>>>,
     oauth_token_provider: Arc<OnceCell<Arc<RefreshTokenProvider>>>,
     cached_oauth_token: Arc<RwLock<Option<CachedAccessToken>>>,
     analytics_scope: Arc<str>,
@@ -1134,7 +1134,7 @@ impl AnalyticsApiClient {
             .clamp(1, self.default_max_pages.max(1))
     }
 
-    async fn token_provider(&self) -> Result<Arc<dyn TokenProvider>, AnalyticsError> {
+    async fn token_provider(&self) -> Result<Arc<AccessTokenCredentials>, AnalyticsError> {
         let provider = self
             .token_provider
             .get_or_try_init(|| async {
@@ -1142,9 +1142,16 @@ impl AnalyticsApiClient {
                     UpstreamAuthMode::RequestHeaderOnly => Err(
                         AnalyticsError::missing_request_access_token(self.token_header.to_string()),
                     ),
-                    UpstreamAuthMode::Adc => gcp_auth::provider()
-                        .await
-                        .map_err(|err| AnalyticsError::AuthBootstrap(err.to_string())),
+                    UpstreamAuthMode::Adc => Builder::default()
+                        .with_scopes(self.analytics_scope.split_whitespace())
+                        .build_access_token_credentials()
+                        .map(Arc::new)
+                        .map_err(|_| {
+                            AnalyticsError::AuthBootstrap(
+                                "Google application default credentials initialization failed"
+                                    .to_string(),
+                            )
+                        }),
                     UpstreamAuthMode::AuthorizedUserAdcFile(_) => Err(
                         AnalyticsError::AuthBootstrap(
                             "server-specific authorized-user ADC is handled by the toolkit refresh-token provider".to_string(),
@@ -1231,9 +1238,10 @@ impl AnalyticsApiClient {
             ),
             UpstreamAuthMode::Adc => {
                 let provider = self.token_provider().await?;
-                let scopes: Vec<&str> = self.analytics_scope.split_whitespace().collect();
-                let token = provider.token(&scopes).await?;
-                Ok(token.as_str().to_string())
+                let token = provider.access_token().await.map_err(|_| {
+                    AnalyticsError::TokenProvider("Google ADC token acquisition failed".to_string())
+                })?;
+                validate_adc_access_token(token.token)
             }
             UpstreamAuthMode::AuthorizedUserAdcFile(path) => {
                 let provider = self.authorized_user_adc_provider().await?.ok_or_else(|| {
@@ -1588,6 +1596,15 @@ pub(crate) fn parse_request_token_header_value(
     normalize_request_token_value(value, header_name)
         .map(Some)
         .map_err(|message| AnalyticsError::malformed_request_access_token(header_name, message))
+}
+
+fn validate_adc_access_token(token: String) -> Result<String, AnalyticsError> {
+    if token.is_empty() || !token.bytes().all(|byte| (0x21..=0x7e).contains(&byte)) {
+        return Err(AnalyticsError::TokenProvider(
+            "Google ADC returned an invalid access token".to_string(),
+        ));
+    }
+    Ok(token)
 }
 
 fn normalize_request_token_value(raw_value: &str, header_name: &str) -> Result<String, String> {
@@ -2769,6 +2786,25 @@ mod tests {
             .expect_err("cleartext upstream request URL should fail");
         assert_eq!(err.code(), "INVALID_PARAMS");
         assert!(err.to_string().contains("https"));
+    }
+
+    #[test]
+    fn adc_token_validation_rejects_malformed_credentials_without_disclosing_them() {
+        let valid = "ya29.synthetic-token";
+        assert_eq!(validate_adc_access_token(valid.to_string()).unwrap(), valid);
+        for invalid in [
+            "",
+            "secret with spaces",
+            "secret\nvalue",
+            "secret\rvalue",
+            "é",
+        ] {
+            let error = validate_adc_access_token(invalid.to_string()).unwrap_err();
+            assert_eq!(
+                error.to_string(),
+                "token provider error: Google ADC returned an invalid access token"
+            );
+        }
     }
 
     #[test]

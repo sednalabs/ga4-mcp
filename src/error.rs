@@ -30,7 +30,7 @@ pub enum AnalyticsError {
     MalformedRequestAccessToken { header: String, message: String },
 
     #[error("token provider error: {0}")]
-    TokenProvider(#[from] gcp_auth::Error),
+    TokenProvider(String),
 
     #[error("http client transport error: {0}")]
     Transport(#[from] reqwest::Error),

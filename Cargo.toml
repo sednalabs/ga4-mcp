@@ -15,7 +15,7 @@ axum = "0.8.8"
 axum-server = { version = "0.8.0", features = ["tls-rustls"] }
 clap = { version = "4.5.60", features = ["derive", "env"] }
 duckdb = { version = "~1.10506.1", default-features = false, features = ["bundled"] }
-gcp_auth = "0.12.7"
+google-cloud-auth = { version = "=1.19.0", default-features = false }
 ipnet = "2.11.0"
 mcp-toolkit-http = { git = "https://github.com/sednalabs/mcp-toolkit-rs", rev = "953236452a13109ba32d66c492b7acbc2396b3da", package = "mcp-toolkit-http", features = ["session"] }
 mcp-toolkit-core = { git = "https://github.com/sednalabs/mcp-toolkit-rs", rev = "953236452a13109ba32d66c492b7acbc2396b3da", package = "mcp-toolkit-core" }
