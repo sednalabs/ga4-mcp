@@ -196,7 +196,6 @@ impl NativeOidcBrowserLogin<GoogleNativeCredentials> for GoogleNativeLogin {
     }
 }
 
-
 pub(crate) const NATIVE_GOOGLE_HEADER: &str = "x-ga4-native-google-token";
 
 /// Resource-server bridge for a contained native OAuth router. The local
@@ -204,7 +203,8 @@ pub(crate) const NATIVE_GOOGLE_HEADER: &str = "x-ga4-native-google-token";
 #[derive(Clone)]
 pub(crate) struct NativeGrantDispatch {
     pub(crate) authenticator: Arc<mcp_toolkit_auth::Authenticator>,
-    pub(crate) store: Arc<mcp_toolkit_auth::native_oauth::NativeOAuthStore<GoogleNativeCredentials>>,
+    pub(crate) store:
+        Arc<mcp_toolkit_auth::native_oauth::NativeOAuthStore<GoogleNativeCredentials>>,
 }
 
 pub(crate) async fn dispatch_native_google_grant(
@@ -488,8 +488,8 @@ mod tests {
         use mcp_toolkit_auth::{
             AuthConfig, AuthMode, Authenticator,
             native_oauth::{
-                NativeAuthorizationRequest, NativeOAuthConfig, NativeOAuthLimits,
-                NativeOAuthStore, NativePublicClient, NativeTokenResponse,
+                NativeAuthorizationRequest, NativeOAuthConfig, NativeOAuthLimits, NativeOAuthStore,
+                NativePublicClient, NativeTokenResponse,
             },
             surface::{AuthSurfaceConfig, AuthSurfaceLayer, IssuerEntry},
         };
@@ -530,23 +530,25 @@ mod tests {
         let report_calls = calls.clone();
         let provider = Router::new().route("/token", post(exchange)).route(
             "/v1beta/properties/{report}",
-            post(move |headers: axum::http::HeaderMap, Json(_): Json<Value>| {
-                let report_calls = report_calls.clone();
-                async move {
-                    report_calls.fetch_add(1, Ordering::SeqCst);
-                    let marker = match headers.get("authorization").unwrap().to_str().unwrap() {
-                        "Bearer fixture-access-a" => "only-a",
-                        "Bearer fixture-access-b" => "only-b",
-                        _ => panic!("unexpected provider credential"),
-                    };
-                    Json(json!({
-                        "dimensionHeaders":[{"name":"country"}],
-                        "metricHeaders":[{"name":"activeUsers","type":"TYPE_INTEGER"}],
-                        "rows":[{"dimensionValues":[{"value":marker}],
-                                 "metricValues":[{"value":"1"}]}],"rowCount":1
-                    }))
-                }
-            }),
+            post(
+                move |headers: axum::http::HeaderMap, Json(_): Json<Value>| {
+                    let report_calls = report_calls.clone();
+                    async move {
+                        report_calls.fetch_add(1, Ordering::SeqCst);
+                        let marker = match headers.get("authorization").unwrap().to_str().unwrap() {
+                            "Bearer fixture-access-a" => "only-a",
+                            "Bearer fixture-access-b" => "only-b",
+                            _ => panic!("unexpected provider credential"),
+                        };
+                        Json(json!({
+                            "dimensionHeaders":[{"name":"country"}],
+                            "metricHeaders":[{"name":"activeUsers","type":"TYPE_INTEGER"}],
+                            "rows":[{"dimensionValues":[{"value":marker}],
+                                     "metricValues":[{"value":"1"}]}],"rowCount":1
+                        }))
+                    }
+                },
+            ),
         );
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let provider_url = format!("http://{}", listener.local_addr().unwrap());
@@ -825,15 +827,25 @@ mod tests {
                 axum::http::StatusCode::UNAUTHORIZED
             );
         }
-        store.revoke("fixture-client", a.access_token.expose_secret()).unwrap();
+        store
+            .revoke("fixture-client", a.access_token.expose_secret())
+            .unwrap();
         assert_eq!(
-            call(a.access_token.expose_secret()).send().await.unwrap().status(),
+            call(a.access_token.expose_secret())
+                .send()
+                .await
+                .unwrap()
+                .status(),
             axum::http::StatusCode::UNAUTHORIZED
         );
         assert_eq!(calls.load(Ordering::SeqCst), 2);
-        assert!(report(call(b.access_token.expose_secret())).await.to_string().contains("only-b"));
+        assert!(
+            report(call(b.access_token.expose_secret()))
+                .await
+                .to_string()
+                .contains("only-b")
+        );
         task.abort();
         provider_task.abort();
     }
-
 }
