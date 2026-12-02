@@ -234,17 +234,27 @@ pub fn build_native_browser_read_only_router(
         || resource != format!("{}/mcp", issuer.trim_end_matches('/'))
         || settings.auth.issuer.as_deref() != Some(issuer.as_str())
         || settings.auth.resource_url.as_deref() != Some(resource.as_str())
-        || settings.auth.required_scopes != [MCP_READ_SCOPE]
-        || settings.auth.scopes_supported != [MCP_READ_SCOPE]
+        || settings.auth.required_scopes.len() != 1
+        || settings.auth.required_scopes[0] != MCP_READ_SCOPE
+        || settings.auth.scopes_supported.len() != 1
+        || settings.auth.scopes_supported[0] != MCP_READ_SCOPE
         || config.clients.iter().any(|client| !read_only_request(&client.scopes))
         || config.limits.grant_ttl > MAX_LOCAL_GRANT_TTL
     {
         return Err(anyhow::anyhow!("invalid native read-only OAuth configuration"));
     }
-    let client_ids: std::collections::HashSet<_> =
-        config.clients.iter().map(|client| client.client_id.clone()).collect();
+    let client_ids: std::collections::HashSet<_> = config
+        .clients
+        .iter()
+        .map(|client| client.client_id.clone())
+        .collect();
     if !settings.auth.allowed_client_ids.is_empty()
-        && settings.auth.allowed_client_ids.iter().cloned().collect::<std::collections::HashSet<_>>()
+        && settings
+            .auth
+            .allowed_client_ids
+            .iter()
+            .cloned()
+            .collect::<std::collections::HashSet<_>>()
             != client_ids
     {
         return Err(anyhow::anyhow!("native OAuth client allowlist mismatch"));
@@ -302,7 +312,10 @@ pub fn build_native_browser_read_only_router(
             jwks_uri: None,
             introspection_endpoint: None,
             device_authorization_endpoint: None,
-            grant_types_supported: Some(vec!["authorization_code".to_owned(), "refresh_token".to_owned()]),
+            grant_types_supported: Some(vec![
+                "authorization_code".to_owned(),
+                "refresh_token".to_owned(),
+            ]),
             client_id_metadata_document_supported: None,
             token_endpoint_auth_methods_supported: Some(vec!["none".to_owned()]),
             code_challenge_methods_supported: Some(vec!["S256".to_owned()]),
@@ -690,21 +703,21 @@ mod tests {
         .unwrap();
         let scopes = BTreeSet::from([MCP_READ_SCOPE.to_owned()]);
         let native_config = NativeOAuthConfig {
-                issuer: ISSUER.to_owned(),
-                resource: RESOURCE.to_owned(),
-                clients: vec![NativePublicClient {
-                    client_id: "fixture-client".to_owned(),
-                    redirect_uris: vec![REDIRECT.to_owned()],
-                    scopes: scopes.clone(),
-                }],
-                limits: NativeOAuthLimits {
-                    max_pending: 8,
-                    max_grants: 8,
-                    pending_ttl: Duration::from_secs(60),
-                    code_ttl: Duration::from_secs(30),
-                    access_ttl: Duration::from_secs(60),
-                    grant_ttl: Duration::from_secs(300),
-                },
+            issuer: ISSUER.to_owned(),
+            resource: RESOURCE.to_owned(),
+            clients: vec![NativePublicClient {
+                client_id: "fixture-client".to_owned(),
+                redirect_uris: vec![REDIRECT.to_owned()],
+                scopes: scopes.clone(),
+            }],
+            limits: NativeOAuthLimits {
+                max_pending: 8,
+                max_grants: 8,
+                pending_ttl: Duration::from_secs(60),
+                code_ttl: Duration::from_secs(30),
+                access_ttl: Duration::from_secs(60),
+                grant_ttl: Duration::from_secs(300),
+            },
         };
         let auth_config = AuthConfig {
             mode: AuthMode::Introspection,
@@ -791,7 +804,7 @@ mod tests {
             client_json.as_bytes(),
         )
         .unwrap();
-        let issue = |subject: &str, refresh: &str| -> NativeTokenResponse {
+        let issue = |subject: &str, refresh: &str| -> String {
             let mut tokens = fixture_tokens();
             tokens.refresh_token = Some(SecretString::new(refresh));
             let credentials =
@@ -815,19 +828,15 @@ mod tests {
                 )
                 .unwrap();
             let url = reqwest::Url::parse(redirect.expose_secret()).unwrap();
-            let code = url
-                .query_pairs()
+            url.query_pairs()
                 .find(|(key, _)| key == "code")
                 .unwrap()
                 .1
-                .into_owned();
-            store
-                .exchange_code("fixture-client", REDIRECT, RESOURCE, &code, VERIFIER)
-                .unwrap()
+                .into_owned()
         };
-        let a = issue("google-a", "fixture-refresh-a");
-        let b = issue("google-b", "fixture-refresh-b");
-        let mismatched = {
+        let a_code = issue("google-a", "fixture-refresh-a");
+        let b_code = issue("google-b", "fixture-refresh-b");
+        let mismatched_code = {
             let mut tokens = fixture_tokens();
             tokens.refresh_token = Some(SecretString::new("fixture-refresh-a"));
             let credentials =
@@ -850,16 +859,13 @@ mod tests {
                     Arc::new(credentials),
                 )
                 .unwrap();
-            let code = reqwest::Url::parse(redirect.expose_secret())
+            reqwest::Url::parse(redirect.expose_secret())
                 .unwrap()
                 .query_pairs()
                 .find(|(key, _)| key == "code")
                 .unwrap()
                 .1
-                .into_owned();
-            store
-                .exchange_code("fixture-client", REDIRECT, RESOURCE, &code, VERIFIER)
-                .unwrap()
+                .into_owned()
         };
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let endpoint = format!("http://{}/mcp", listener.local_addr().unwrap());
@@ -887,34 +893,107 @@ mod tests {
             .unwrap();
         let metadata: Value = browser_http
             .get(format!("{root}/.well-known/oauth-authorization-server"))
-            .send().await.unwrap().json().await.unwrap();
+            .send()
+            .await
+            .unwrap()
+            .error_for_status()
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
         assert_eq!(metadata["issuer"], ISSUER);
-        assert_eq!(metadata["authorization_endpoint"], format!("{ISSUER}/oauth/authorize"));
-        assert_eq!(metadata["revocation_endpoint"], format!("{ISSUER}/oauth/revoke"));
+        assert_eq!(
+            metadata["authorization_endpoint"],
+            format!("{ISSUER}/oauth/authorize")
+        );
+        assert_eq!(
+            metadata["revocation_endpoint"],
+            format!("{ISSUER}/oauth/revoke")
+        );
         assert_eq!(metadata["code_challenge_methods_supported"], json!(["S256"]));
         let protected: Value = browser_http
             .get(format!("{root}/.well-known/oauth-protected-resource/mcp"))
-            .send().await.unwrap().json().await.unwrap();
+            .send()
+            .await
+            .unwrap()
+            .error_for_status()
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
         assert_eq!(protected["resource"], RESOURCE);
         assert_eq!(protected["authorization_servers"], json!([ISSUER]));
-        let start = browser_http.get(format!("{root}/oauth/authorize")).query(&[
-            ("response_type", "code"), ("client_id", "fixture-client"),
-            ("redirect_uri", REDIRECT), ("resource", RESOURCE), ("state", "browser-fixture"),
-            ("scope", MCP_READ_SCOPE), ("code_challenge", CHALLENGE),
-            ("code_challenge_method", "S256"),
-        ]).send().await.unwrap();
+        let start = browser_http
+            .get(format!("{root}/oauth/authorize"))
+            .query(&[
+                ("response_type", "code"),
+                ("client_id", "fixture-client"),
+                ("redirect_uri", REDIRECT),
+                ("resource", RESOURCE),
+                ("state", "browser-fixture"),
+                ("scope", MCP_READ_SCOPE),
+                ("code_challenge", CHALLENGE),
+                ("code_challenge_method", "S256"),
+            ])
+            .send()
+            .await
+            .unwrap();
         assert!(start.status().is_redirection());
         let target = reqwest::Url::parse(start.headers()["location"].to_str().unwrap()).unwrap();
         assert_eq!(target.host_str(), Some("accounts.google.com"));
         assert!(target.query_pairs().any(|(key, _)| key == "nonce"));
         assert!(start.headers().contains_key("set-cookie"));
-        assert!(!browser_http.get(format!("{root}/oauth/provider/callback"))
-            .send().await.unwrap().status().is_success());
+        assert!(
+            !browser_http
+                .get(format!("{root}/oauth/provider/callback"))
+                .send()
+                .await
+                .unwrap()
+                .status()
+                .is_success()
+        );
         let untrusted_host = browser_http
             .get(format!("{root}/.well-known/oauth-authorization-server"))
             .header("host", "untrusted.example")
-            .send().await.unwrap();
+            .send()
+            .await
+            .unwrap();
         assert!(!untrusted_host.status().is_success());
+
+        // Synthetic verified provider admissions above isolate this test
+        // from Google. Redeem their actual local codes over HTTP with PKCE.
+        let exchange = |code: &str| {
+            browser_http.post(format!("{root}/oauth/token")).form(&[
+                ("grant_type", "authorization_code"),
+                ("client_id", "fixture-client"),
+                ("redirect_uri", REDIRECT),
+                ("resource", RESOURCE),
+                ("code", code),
+                ("code_verifier", VERIFIER),
+            ])
+        };
+        async fn redeem(request: reqwest::RequestBuilder) -> NativeTokenResponse {
+            let response = request.send().await.unwrap();
+            assert_eq!(response.status(), axum::http::StatusCode::OK);
+            assert_eq!(response.headers()["cache-control"], "no-store");
+            let tokens: Value = response.json().await.unwrap();
+            assert_eq!(tokens["token_type"], "Bearer");
+            assert_eq!(tokens["scope"], MCP_READ_SCOPE);
+            NativeTokenResponse {
+                access_token: SecretString::new(tokens["access_token"].as_str().unwrap()),
+                refresh_token: SecretString::new(tokens["refresh_token"].as_str().unwrap()),
+                expires_in: tokens["expires_in"].as_u64().unwrap(),
+                scope: tokens["scope"].as_str().unwrap().to_owned(),
+            }
+        }
+        let a = redeem(exchange(&a_code)).await;
+        let b = redeem(exchange(&b_code)).await;
+        let mismatched = redeem(exchange(&mismatched_code)).await;
+        // Replaying a code can revoke its derived grant. Use a separate
+        // fixture so the two principals below remain valid.
+        let replay_code = issue("google-replay", "fixture-refresh-a");
+        let _replay_token = redeem(exchange(&replay_code)).await;
+        assert!(!exchange(&replay_code).send().await.unwrap().status().is_success());
         let call = |token: &str| {
             http.post(&endpoint)
                 .bearer_auth(token)
@@ -966,17 +1045,27 @@ mod tests {
         }
         // Local refresh and revocation use the joined HTTP endpoints, not
         // direct store methods. A revoked token must not reach Google.
-        let rotation = browser_http.post(format!("{root}/oauth/token")).form(&[
-            ("grant_type", "refresh_token"), ("client_id", "fixture-client"),
-            ("refresh_token", a.refresh_token.expose_secret()), ("resource", RESOURCE),
-        ]).send().await.unwrap();
+        let rotation = browser_http
+            .post(format!("{root}/oauth/token"))
+            .form(&[
+                ("grant_type", "refresh_token"),
+                ("client_id", "fixture-client"),
+                ("refresh_token", a.refresh_token.expose_secret()),
+                ("resource", RESOURCE),
+            ])
+            .send()
+            .await
+            .unwrap();
         assert_eq!(rotation.status(), axum::http::StatusCode::OK);
         let rotated: Value = rotation.json().await.unwrap();
         let rotated_access = rotated["access_token"].as_str().unwrap();
         assert_ne!(rotated_access, a.access_token.expose_secret());
-        let revoked = browser_http.post(format!("{root}/oauth/revoke")).form(&[
-            ("client_id", "fixture-client"), ("token", rotated_access),
-        ]).send().await.unwrap();
+        let revoked = browser_http
+            .post(format!("{root}/oauth/revoke"))
+            .form(&[("client_id", "fixture-client"), ("token", rotated_access)])
+            .send()
+            .await
+            .unwrap();
         assert!(revoked.status().is_success());
         assert_eq!(
             call(rotated_access).send().await.unwrap().status(),
