@@ -300,7 +300,8 @@ Set `GOOGLE_ANALYTICS_MCP_CAPABILITY_PROFILE` (or `--capability-profile`) to con
   Operator-defined linked export project, billing project, location and maximum bytes are required.
   Dry runs are the default; paid execution requires separate operator and caller opt-in.
   The read-only credential cannot remotely cancel a job; the provider timeout is best effort.
-- `mutation`: trusted local stdio only, exact `analytics.edit`, config-only credentials, and per-operation client approval. No HTTP exposure. See the security model.
+- `mutation`: trusted local stdio only, config-only credentials, and per-operation client approval. No HTTP exposure. See the security model.
+  Requires exact `GOOGLE_ANALYTICS_MCP_SCOPE=https://www.googleapis.com/auth/analytics.edit`.
 
 Scratchpad sessions are not yet isolated by authenticated principal. Use stdio
 for scratchpad workflows, or a dedicated single-user loopback HTTP process with
