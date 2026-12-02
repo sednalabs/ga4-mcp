@@ -39,6 +39,7 @@ tracing-subscriber = { version = "0.3.22", features = ["env-filter", "fmt"] }
 uuid = { version = "1.29.3", features = ["v4"] }
 
 [dev-dependencies]
+rmcp = { version = "=3.9.0", features = ["client", "transport-streamable-http-client-reqwest"] }
 jsonwebtoken = { version = "=11.1.0", features = ["aws_lc_rs"] }
 mcp-toolkit-testing = { git = "https://github.com/sednalabs/mcp-toolkit-rs", rev = "953236452a13109ba32d66c492b7acbc2396b3da", package = "mcp-toolkit-testing" }
 
