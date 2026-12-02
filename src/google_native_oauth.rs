@@ -875,8 +875,8 @@ mod tests {
         // This Linux-only fixture must not let TMPDIR or argv select either
         // the file to overwrite or the executable to run. Create a new,
         // private file atomically and run this same test binary via procfs.
-        let path = std::path::Path::new("/tmp")
-            .join(format!("ga4-oidc-ca-{}.pem", uuid::Uuid::new_v4()));
+        let path =
+            std::path::Path::new("/tmp").join(format!("ga4-oidc-ca-{}.pem", uuid::Uuid::new_v4()));
         let mut ca = std::fs::OpenOptions::new()
             .write(true)
             .create_new(true)
