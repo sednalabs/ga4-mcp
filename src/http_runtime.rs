@@ -143,7 +143,7 @@ pub(crate) fn build_http_router(
     settings: &HttpSettings,
     auth_layer: Option<(AuthSurfaceLayer, Arc<Authenticator>)>,
 ) -> Result<Router> {
-    build_http_router_inner(server, settings, auth_layer, None)
+    build_http_router_inner(server, settings, auth_layer, None, None)
 }
 
 /// Assemble a contained, native OAuth read-only resource router for offline
@@ -161,6 +161,22 @@ pub fn build_native_read_only_router(
             crate::google_native_oauth::GoogleNativeCredentials,
         >,
     >,
+) -> Result<Router> {
+    build_native_read_only_router_with_routes(server, settings, auth_layer, store, None)
+}
+
+// Keep native public OAuth routes outside the resource authenticator, but
+// inside the same transport admission and audit layers.
+pub(crate) fn build_native_read_only_router_with_routes(
+    server: AnalyticsMcp,
+    settings: &HttpSettings,
+    auth_layer: (AuthSurfaceLayer, Arc<Authenticator>),
+    store: Arc<
+        mcp_toolkit_auth::native_oauth::NativeOAuthStore<
+            crate::google_native_oauth::GoogleNativeCredentials,
+        >,
+    >,
+    native_routes: Option<Router>,
 ) -> Result<Router> {
     use crate::config::{CapabilityProfile, UpstreamTokenSource};
     use crate::google_native_oauth::{NATIVE_GOOGLE_HEADER, NativeGrantDispatch};
@@ -182,7 +198,13 @@ pub fn build_native_read_only_router(
         authenticator: auth_layer.1.clone(),
         store,
     };
-    build_http_router_inner(server, settings, Some(auth_layer), Some(dispatch))
+    build_http_router_inner(
+        server,
+        settings,
+        Some(auth_layer),
+        Some(dispatch),
+        native_routes,
+    )
 }
 
 fn build_http_router_inner(
@@ -190,6 +212,7 @@ fn build_http_router_inner(
     settings: &HttpSettings,
     auth_layer: Option<(AuthSurfaceLayer, Arc<Authenticator>)>,
     native: Option<crate::google_native_oauth::NativeGrantDispatch>,
+    native_routes: Option<Router>,
 ) -> Result<Router> {
     let server_factory = server.clone();
     let runtime = build_local_streamable_http_service(
@@ -235,6 +258,9 @@ fn build_http_router_inner(
         .with_state(guard_state.clone());
     if let Some((auth_layer, _)) = auth_layer {
         router = router.layer(auth_layer);
+    }
+    if let Some(routes) = native_routes {
+        router = router.merge(routes);
     }
     // Axum executes the last-added layer first. Transport admission must
     // precede auth, including discovery responses handled by AuthSurfaceLayer.
