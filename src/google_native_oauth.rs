@@ -233,6 +233,29 @@ pub fn build_native_browser_read_only_router(
     axum::Router,
     Arc<mcp_toolkit_auth::native_oauth::NativeOAuthStore<GoogleNativeCredentials>>,
 )> {
+    let callback = reqwest::Url::parse(&config.issuer)?.join("/oauth/provider/callback")?;
+    let login = GoogleNativeLogin::from_client_json(client_json, callback.as_str())?;
+    build_native_browser_read_only_router_with_login(
+        server,
+        settings,
+        config,
+        login,
+        "https://www.googleapis.com/oauth2/v3/certs",
+    )
+}
+
+// Private assembly boundary. Production callers can only use the pinned
+// Google constructor above; the offline fixture supplies loopback endpoints.
+fn build_native_browser_read_only_router_with_login(
+    server: crate::server::AnalyticsMcp,
+    settings: &crate::http_config::HttpSettings,
+    config: mcp_toolkit_auth::native_oauth::NativeOAuthConfig,
+    login: GoogleNativeLogin,
+    jwks_uri: &str,
+) -> anyhow::Result<(
+    axum::Router,
+    Arc<mcp_toolkit_auth::native_oauth::NativeOAuthStore<GoogleNativeCredentials>>,
+)> {
     use mcp_toolkit_auth::{
         AuthConfig, AuthMode, Authenticator,
         native_oauth::{
@@ -285,10 +308,10 @@ pub fn build_native_browser_read_only_router(
         return Err(anyhow::anyhow!("native OAuth client allowlist mismatch"));
     }
     let callback = origin.join("/oauth/provider/callback")?;
-    let login = Arc::new(GoogleNativeLogin::from_client_json(
-        client_json,
-        callback.as_str(),
-    )?);
+    if login.callback != callback.as_str() {
+        return Err(anyhow::anyhow!("native OAuth callback mismatch"));
+    }
+    let login = Arc::new(login);
     let pending = Arc::new(PendingOAuthStore::new(PendingOAuthLimits {
         max_pending: config.limits.max_pending,
         max_pending_per_principal: 1,
@@ -303,7 +326,7 @@ pub fn build_native_browser_read_only_router(
         login.authorization_endpoint(),
         GOOGLE_ISSUER,
         login.client_id(),
-        "https://www.googleapis.com/oauth2/v3/certs",
+        jwks_uri,
     )?;
     let routes = browser
         .merge(token_router(store.clone()))
@@ -690,8 +713,213 @@ mod tests {
         assert!(denied.access_token().await.is_err());
         server.abort();
     }
+
+    // Public synthetic RSA signing key reused from the toolkit OIDC fixture.
+    // The loopback certificate is from hosted_scratchpad.rs. No service
+    // trusts either fixture outside the isolated test process.
+    const SIGNED_FIXTURE_KEY: &str = concat!(
+        "-----BEGIN PRIVATE KEY-----\n",
+        "MIIEvQIBADANBgkqhkiG9w0BAQEFAASCBKcwggSjAgEAAoIBAQDbiyqKSPtK6dgJ\n",
+        "vxAgN6j9rdbMvNQHMyldCmBwh0HhLwwrvt19Se9WPKxtunAnv7Wsx/e0BO3c6VSs\n",
+        "QquS0/I2lXzO7sakCXZIIsJnxqu5xW3WfMG/vNuW7PbE04I3d+VDJCejRmcuJVgL\n",
+        "/I2KoUvva0bRvdorwdiaNg5qTT5S6L93mVFzPLE3zmrPSWmwmyl3DpKK7KZigWfM\n",
+        "luDmk4nG/rSghGBqJdfargBJcbcx85345Se8a6bg1Hjk+7NoG1JRSjwovyh7V8If\n",
+        "SpO6ZK8UTa0OZErUzUY1BYl9WO+eIzLawA+RdpE3gSJEWk4b8CGI0HmOiEGb3l6W\n",
+        "W+WgJRITAgMBAAECggEAIl7nvTg5dfF6kTq4ghVktLkbXfiZXeUxw8SvnikMHyki\n",
+        "nSinprPwBI7Bf05HEm9Y4yDNVAF04cx6epuCHp267Qu7O0Rg6eZ8qO90Lb4J6C6+\n",
+        "CEHbgrKaUvHB8m+bPSbdSC/SsCUCBf9Hs7IJe3DOzBVTRDFBBO+3WEaVPCmKqSed\n",
+        "DWCuhtwSH3KYh/AIEcosd48b6/jdNTUoKyNE7DU6IKEzb9EClkIoXP77u7UZ3v8s\n",
+        "o6TxNRd1cJFC3cMqBsJvg6wBecqFPese/RB3kEEZy3b2AScfFEtJUiOMcjjGqHJi\n",
+        "0P33sCxNX53ORXiP6VXGsj7/T6ABJDJIQ03pda+p5QKBgQD8eaBuFsyKw4xAOWjn\n",
+        "BMfJlbrb6NfCTRsN56T1JZpt1jjhWsMsTJRttTMjcpE53/eF3oanJYVfN0GByDms\n",
+        "sDkoUXGzj9bqA2sQNRZsgXE3NRtjHRAkKpeJJHkb6Q2V1QH8ax6nvnISjRgPlSJt\n",
+        "wq+C/9SB3PPee/DVOzEkv2Ey1wKBgQDem9a7l7CWFGVdPkGed31FYXbj9FAA3NTN\n",
+        "qtLSgy20nC9vvBgDoii8ArCVnuU9n1bv1Sp4kjEwoMDLGTKPVaC+j/2ZO2uq7m6f\n",
+        "7/Kbt3f25BJ1637RzQDKOVNfImE6MTthKLzuIIpFlqQGvzMEngZYg5xe/ci/jei1\n",
+        "pmoY2i7vJQKBgEFLXz85bDqy6fGuJ0Afz1+F9qZq6GnasRV+g/3WdMLVNS6q33D0\n",
+        "eSqKQyh2t7JFBum7LA3MOVrvmmRrGOddR9ryfTpYB9fLfIPbhuoW6+XAOU3/tS31\n",
+        "Se1w3lVmh1nplbLnLS1qpmu/y6o0AoxqXiO98AKJ1xQB773lqgb767JPAoGBAKbn\n",
+        "LwPtwp9z4WAc2nQm4MzRO6PEPOu4pvEhH/poEi+1XremzlaDEYmNdrpnrTcbrcIa\n",
+        "EELgUXNFQ+fDF65yJBhcu2ZVL++z30uZS0xHLfH1pIW3MJm629nDS2grzbwkx4Gc\n",
+        "WrMrwKBWRtssJeNTXCynWOm72/ULQCxZ/nhttfzlAoGAN3zRjc1jC5H3C5gsXGi9\n",
+        "e9Wh3orN4+b3dIsbntJL8YQ9hXQR2k6JLiAGRCNyEeCDVDGLE/muWDVwjwnPxL3u\n",
+        "B9jyeFuxpFTX8U6NS//SeLtXktSzk9R18fAJukTo1mBX5gVovNeuOlulwE12jhfY\n",
+        "MlUg5Xo2D+V6xn8F1i/Gu94=\n",
+        "-----END PRIVATE KEY-----\n",
+    );
+    const SIGNED_FIXTURE_N: &str = "24sqikj7SunYCb8QIDeo_a3WzLzUBzMpXQpgcIdB4S8MK77dfUnvVjysbbpwJ7-1rMf3tATt3OlUrEKrktPyNpV8zu7GpAl2SCLCZ8arucVt1nzBv7zbluz2xNOCN3flQyQno0ZnLiVYC_yNiqFL72tG0b3aK8HYmjYOak0-Uui_d5lRczyxN85qz0lpsJspdw6SiuymYoFnzJbg5pOJxv60oIRgaiXX2q4ASXG3MfOd-OUnvGum4NR45PuzaBtSUUo8KL8oe1fCH0qTumSvFE2tDmRK1M1GNQWJfVjvniMy2sAPkXaRN4EiRFpOG_AhiNB5johBm95ellvloCUSEw";
+    #[cfg(target_os = "linux")]
+    const TLS_CA: &str = concat!(
+        "-----BEGIN CERTIFICATE-----\n",
+        "MIIBZjCCAQygAwIBAgIUPKVYejvXKMFP/9042Kbf9qsVP9kwCgYIKoZIzj0EAwIw\n",
+        "HzEdMBsGA1UEAwwUR0E0IGxvb3BiYWNrIHRlc3QgQ0EwHhcNMjAwMTAxMDAwMDAw\n",
+        "WhcNNDAwMTAxMDAwMDAwWjAfMR0wGwYDVQQDDBRHQTQgbG9vcGJhY2sgdGVzdCBD\n",
+        "QTBZMBMGByqGSM49AgEGCCqGSM49AwEHA0IABKeO4qZcqR+XNEeiX3ZGPKxhSecT\n",
+        "lU+pAylDtYE9KzN2GTuxiVIEAjC+mNeHDjJozrOmzqlE1up0I7qcwJzdw6KjJjAk\n",
+        "MBIGA1UdEwEB/wQIMAYBAf8CAQAwDgYDVR0PAQH/BAQDAgEGMAoGCCqGSM49BAMC\n",
+        "A0gAMEUCIEanchkk3dvfAxAhaLDNU8xMLVJ0aJNikKePyW6E6yGZAiEAyCsceBDK\n",
+        "1cjHpWce4fiEOjrT4+N8CalCph7bKXDrj0U=\n",
+        "-----END CERTIFICATE-----\n"
+    );
+    const TLS_CERT: &str = concat!(
+        "-----BEGIN CERTIFICATE-----\n",
+        "MIIBiTCCATCgAwIBAgIUSwGLZU+VvPqmlX3D62AciN3So6swCgYIKoZIzj0EAwIw\n",
+        "HzEdMBsGA1UEAwwUR0E0IGxvb3BiYWNrIHRlc3QgQ0EwHhcNMjAwMTAxMDAwMDAw\n",
+        "WhcNNDAwMTAxMDAwMDAwWjAjMSEwHwYDVQQDDBhHQTQgbG9vcGJhY2sgdGVzdCBz\n",
+        "ZXJ2ZXIwWTATBgcqhkjOPQIBBggqhkjOPQMBBwNCAATgLmiQ3zy2OMU5MSXigRr0\n",
+        "IAWE2jFlbZCnQIaZMh1kF19rjMrfalvekiiFbq8JtK9muBkf9hoxBj2RuVES+Ccf\n",
+        "o0YwRDAMBgNVHRMBAf8EAjAAMA8GA1UdEQQIMAaHBH8AAAEwEwYDVR0lBAwwCgYI\n",
+        "KwYBBQUHAwEwDgYDVR0PAQH/BAQDAgeAMAoGCCqGSM49BAMCA0cAMEQCIDw1xBHJ\n",
+        "uV/W2YZO1Q9ROwtjx+Fn5R496c3cJAgHkj+fAiARjRVHMl8Bl6HVJFHlYF4/akhz\n",
+        "zY9OIH1il35A81pUmg==\n",
+        "-----END CERTIFICATE-----\n"
+    );
+    const TLS_KEY: &str = concat!(
+        "-----BEGIN PRIVATE KEY-----\n",
+        "MIGHAgEAMBMGByqGSM49AgEGCCqGSM49AwEHBG0wawIBAQQgSkPi2C0UUOFGtIJ/\n",
+        "qJE0FbzcOrC3zXUceWIKl+O26o2hRANCAATgLmiQ3zy2OMU5MSXigRr0IAWE2jFl\n",
+        "bZCnQIaZMh1kF19rjMrfalvekiiFbq8JtK9muBkf9hoxBj2RuVES+Ccf\n",
+        "-----END PRIVATE KEY-----\n"
+    );
+
+    fn signed_fixture_token(mode: &str, nonce: &str) -> String {
+        use jsonwebtoken::{Algorithm, EncodingKey, Header, encode};
+        use std::time::{SystemTime, UNIX_EPOCH};
+
+        let mut header = Header::new(Algorithm::RS256);
+        header.kid = Some("fixture".to_owned());
+        let now = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_secs();
+        let issuer = if mode == "wrong-issuer" {
+            "https://wrong.fixture.test"
+        } else {
+            GOOGLE_ISSUER
+        };
+        let audience = if mode == "wrong-audience" {
+            "wrong-client"
+        } else {
+            "fixture-provider-client"
+        };
+        let subject = if mode == "b" { "google-b" } else { "google-a" };
+        let nonce = if mode == "wrong-nonce" {
+            "wrong-nonce"
+        } else {
+            nonce
+        };
+        let mut token = encode(
+            &header,
+            &serde_json::json!({
+                "iss":issuer,"aud":audience,"sub":subject,
+                "nonce":nonce,"iat":now,"exp":now+120
+            }),
+            &EncodingKey::from_rsa_pem(SIGNED_FIXTURE_KEY.as_bytes()).unwrap(),
+        )
+        .unwrap();
+        if mode == "bad-signature" {
+            let signature = token.rfind('.').unwrap() + 1;
+            let replacement = if token.as_bytes()[signature] == b'A' {
+                "B"
+            } else {
+                "A"
+            };
+            token.replace_range(signature..signature + 1, replacement);
+        }
+        token
+    }
+
+    async fn signed_fixture_jwks() -> (String, tokio::task::JoinHandle<()>) {
+        let _ = rustls::crypto::ring::default_provider().install_default();
+        let config = axum_server::tls_rustls::RustlsConfig::from_pem(
+            TLS_CERT.as_bytes().to_vec(),
+            TLS_KEY.as_bytes().to_vec(),
+        )
+        .await
+        .unwrap();
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        listener.set_nonblocking(true).unwrap();
+        let origin = format!("https://{}", listener.local_addr().unwrap());
+        let app = axum::Router::new().route(
+            "/jwks",
+            axum::routing::get(|| async {
+                axum::Json(serde_json::json!({
+                    "keys":[{"kty":"RSA","kid":"fixture","alg":"RS256",
+                             "use":"sig","key_ops":["verify"],"e":"AQAB","n":SIGNED_FIXTURE_N}]
+                }))
+            }),
+        );
+        let task = tokio::spawn(async move {
+            axum_server::from_tcp_rustls(listener, config)
+                .unwrap()
+                .serve(app.into_make_service())
+                .await
+                .unwrap();
+        });
+        (origin, task)
+    }
+
+    // Trust the loopback CA in a separate Linux test process only. Exercise
+    // the real HTTPS/JWKS client without any production trust override.
+    // No environment mutation in the concurrent test runner.
+    #[cfg(target_os = "linux")]
+    #[tokio::test]
+    async fn signed_google_callback() {
+        const CHILD: &str = "GA4_TEST_SIGNED_CALLBACK_CHILD";
+        if std::env::var_os(CHILD).is_some() {
+            native_grants_dispatch_fixture(true).await;
+            return;
+        }
+        use std::{io::Write, os::unix::fs::OpenOptionsExt};
+
+        // This Linux-only fixture must not let TMPDIR or argv select either
+        // the file to overwrite or the executable to run. Create a new,
+        // private file atomically and run this same test binary via procfs.
+        let path =
+            std::path::Path::new("/tmp").join(format!("ga4-oidc-ca-{}.pem", uuid::Uuid::new_v4()));
+        let mut ca = std::fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .mode(0o600)
+            .open(&path)
+            .expect("create isolated fixture CA");
+        ca.write_all(TLS_CA.as_bytes()).expect("write fixture CA");
+        drop(ca);
+        let output = std::process::Command::new("/proc/self/exe")
+            .args([
+                "--exact",
+                "google_native_oauth::tests::signed_google_callback",
+                "--nocapture",
+            ])
+            .env(CHILD, "1")
+            .env("SSL_CERT_FILE", &path)
+            .env_remove("SSL_CERT_DIR")
+            .env("NO_PROXY", "*")
+            .env("no_proxy", "*")
+            .env_remove("HTTPS_PROXY")
+            .env_remove("https_proxy")
+            .env_remove("HTTP_PROXY")
+            .env_remove("http_proxy")
+            .env_remove("ALL_PROXY")
+            .env_remove("all_proxy")
+            .output();
+        std::fs::remove_file(path).unwrap();
+        let output = output.unwrap();
+        assert!(
+            output.status.success(),
+            "signed callback child failed: {} {}",
+            String::from_utf8_lossy(&output.stdout),
+            String::from_utf8_lossy(&output.stderr)
+        );
+        assert!(String::from_utf8_lossy(&output.stdout).contains("1 passed"));
+    }
+
     #[tokio::test]
     async fn native_grants_dispatch_distinct_credentials_to_real_mcp_tools() {
+        native_grants_dispatch_fixture(false).await;
+    }
+
+    async fn native_grants_dispatch_fixture(signed: bool) {
         use axum::{Form, Json, Router, routing::post};
         use mcp_toolkit_auth::{
             AuthConfig, AuthMode,
@@ -723,6 +951,33 @@ mod tests {
         const CHALLENGE: &str = "E9Melhoa2OwvFrEMTJguCHaoeK1t8URWbuGJSstw-cM";
 
         async fn exchange(Form(form): Form<HashMap<String, String>>) -> Json<Value> {
+            if form.get("grant_type").map(String::as_str) == Some("authorization_code") {
+                assert_eq!(form["client_id"], "fixture-provider-client");
+                assert_eq!(
+                    form["redirect_uri"],
+                    format!("{ISSUER}/oauth/provider/callback")
+                );
+                assert!(!form["code_verifier"].is_empty());
+                let (mode, nonce) = form["code"].split_once(':').unwrap();
+                let refresh = if mode == "b" {
+                    "fixture-refresh-b"
+                } else {
+                    "fixture-refresh-a"
+                };
+                let scope = if mode == "wrong-scope" {
+                    format!(
+                        "{} https://www.googleapis.com/auth/analytics.edit",
+                        provider_scopes().join(" ")
+                    )
+                } else {
+                    provider_scopes().join(" ")
+                };
+                return Json(json!({
+                    "access_token":"fixture-initial-access","refresh_token":refresh,
+                    "expires_in":300,"scope":scope,"token_type":"Bearer",
+                    "id_token":signed_fixture_token(mode, nonce)
+                }));
+            }
             let refresh = form.get("refresh_token").map(String::as_str);
             if refresh == Some("fixture-refresh-expired") {
                 return Json(json!({
@@ -771,10 +1026,18 @@ mod tests {
         let provider_task = tokio::spawn(async move {
             axum::serve(listener, provider).await.unwrap();
         });
+        let jwks = if signed {
+            Some(signed_fixture_jwks().await)
+        } else {
+            None
+        };
+        let auth_origin = jwks
+            .as_ref()
+            .map_or(provider_url.as_str(), |(origin, _)| origin.as_str());
         let provider_client = OAuthClientConfig::new_allow_insecure_loopback(
             "fixture-provider-client",
             None,
-            format!("{provider_url}/auth"),
+            format!("{auth_origin}/auth"),
             format!("{provider_url}/token"),
         )
         .unwrap();
@@ -874,12 +1137,25 @@ mod tests {
         let client_json = std::str::from_utf8(CLIENT)
             .unwrap()
             .replace(CALLBACK, &format!("{ISSUER}/oauth/provider/callback"));
-        let (app, store) = build_native_browser_read_only_router(
-            server,
-            &http_settings,
-            native_config,
-            client_json.as_bytes(),
-        )
+        let (app, store) = if let Some((origin, _)) = &jwks {
+            build_native_browser_read_only_router_with_login(
+                server,
+                &http_settings,
+                native_config,
+                GoogleNativeLogin {
+                    client: provider_client.clone(),
+                    callback: format!("{ISSUER}/oauth/provider/callback"),
+                },
+                &format!("{origin}/jwks"),
+            )
+        } else {
+            build_native_browser_read_only_router(
+                server,
+                &http_settings,
+                native_config,
+                client_json.as_bytes(),
+            )
+        }
         .unwrap();
         let issue = |subject: &str, refresh: &str| -> String {
             let mut tokens = fixture_tokens();
@@ -911,8 +1187,8 @@ mod tests {
                 .1
                 .into_owned()
         };
-        let a_code = issue("google-a", "fixture-refresh-a");
-        let b_code = issue("google-b", "fixture-refresh-b");
+        let mut a_code = (!signed).then(|| issue("google-a", "fixture-refresh-a"));
+        let mut b_code = (!signed).then(|| issue("google-b", "fixture-refresh-b"));
         let expired_code = issue("google-expired", "fixture-refresh-expired");
         let mismatched_code = {
             let mut tokens = fixture_tokens();
@@ -1021,7 +1297,14 @@ mod tests {
             .unwrap();
         assert!(start.status().is_redirection());
         let target = reqwest::Url::parse(start.headers()["location"].to_str().unwrap()).unwrap();
-        assert_eq!(target.host_str(), Some("accounts.google.com"));
+        assert_eq!(
+            target.host_str(),
+            Some(if signed {
+                "127.0.0.1"
+            } else {
+                "accounts.google.com"
+            })
+        );
         assert!(target.query_pairs().any(|(key, _)| key == "nonce"));
         assert!(start.headers().contains_key("set-cookie"));
         assert!(
@@ -1041,8 +1324,112 @@ mod tests {
             .unwrap();
         assert!(!untrusted_host.status().is_success());
 
-        // Synthetic verified provider admissions above isolate this test
-        // from Google. Redeem their actual local codes over HTTP with PKCE.
+        if signed {
+            // Actual provider callback, HTTPS JWKS verification and explicit
+            // consent. Neither principal is admitted by direct store calls.
+            for mode in [
+                "wrong-issuer",
+                "wrong-audience",
+                "wrong-nonce",
+                "bad-signature",
+                "wrong-scope",
+                "a",
+                "b",
+            ] {
+                let response = browser_http
+                    .get(format!("{root}/oauth/authorize"))
+                    .query(&[
+                        ("response_type", "code"),
+                        ("client_id", "fixture-client"),
+                        ("redirect_uri", REDIRECT),
+                        ("resource", RESOURCE),
+                        ("state", mode),
+                        ("scope", MCP_READ_SCOPE),
+                        ("code_challenge", CHALLENGE),
+                        ("code_challenge_method", "S256"),
+                    ])
+                    .send()
+                    .await
+                    .unwrap();
+                assert!(response.status().is_redirection());
+                let target =
+                    reqwest::Url::parse(response.headers()["location"].to_str().unwrap()).unwrap();
+                assert_eq!(target.host_str(), Some("127.0.0.1"));
+                let params: HashMap<_, _> = target.query_pairs().into_owned().collect();
+                let cookie = response.headers()["set-cookie"]
+                    .to_str()
+                    .unwrap()
+                    .split(';')
+                    .next()
+                    .unwrap();
+                let code = format!("{mode}:{}", params["nonce"]);
+                let callback = browser_http
+                    .get(format!("{root}/oauth/provider/callback"))
+                    .header("cookie", cookie)
+                    .query(&[
+                        ("state", params["state"].as_str()),
+                        ("code", code.as_str()),
+                        ("iss", GOOGLE_ISSUER),
+                    ]);
+                let page = callback.try_clone().unwrap().send().await.unwrap();
+                if !matches!(mode, "a" | "b" | "wrong-scope")
+                    || (mode == "wrong-scope" && !page.status().is_success())
+                {
+                    assert!(!page.status().is_success(), "{mode}");
+                    assert!(!page.headers().contains_key("location"));
+                    continue;
+                }
+                assert_eq!(page.status(), axum::http::StatusCode::OK);
+                assert!(!page.headers().contains_key("location"));
+                let consent_cookie = page
+                    .headers()
+                    .get_all("set-cookie")
+                    .iter()
+                    .map(|h| h.to_str().unwrap())
+                    .find(|h| h.starts_with("__Host-mcp-consent-"))
+                    .unwrap()
+                    .split(';')
+                    .next()
+                    .unwrap()
+                    .to_owned();
+                let html = page.text().await.unwrap();
+                assert!(html.contains(if mode == "b" { "google-b" } else { "google-a" }));
+                assert!(!html.contains("fixture-initial-access"));
+                let handle = html
+                    .split("name=\"handle\" value=\"")
+                    .nth(1)
+                    .unwrap()
+                    .split('"')
+                    .next()
+                    .unwrap();
+                let decision = browser_http
+                    .post(format!("{root}/oauth/consent"))
+                    .header("origin", ISSUER)
+                    .header("cookie", &consent_cookie)
+                    .form(&[("handle", handle), ("decision", "approve")]);
+                let approval = decision.try_clone().unwrap().send().await.unwrap();
+                if mode == "wrong-scope" {
+                    assert!(!approval.status().is_success());
+                    assert!(!approval.headers().contains_key("location"));
+                    continue;
+                }
+                assert!(approval.status().is_redirection());
+                let redirect =
+                    reqwest::Url::parse(approval.headers()["location"].to_str().unwrap()).unwrap();
+                let values: HashMap<_, _> = redirect.query_pairs().into_owned().collect();
+                assert_eq!(values["state"], mode);
+                if mode == "a" {
+                    a_code = Some(values["code"].clone());
+                } else {
+                    b_code = Some(values["code"].clone());
+                }
+                assert!(!decision.send().await.unwrap().status().is_success());
+                assert!(!callback.send().await.unwrap().status().is_success());
+            }
+        }
+
+        // Redeem actual local codes over HTTP with PKCE. In signed mode the
+        // two principals originated in the signed browser callback above.
         let exchange = |code: &str| {
             browser_http.post(format!("{root}/oauth/token")).form(&[
                 ("grant_type", "authorization_code"),
@@ -1067,8 +1454,8 @@ mod tests {
                 scope: tokens["scope"].as_str().unwrap().to_owned(),
             }
         }
-        let a = redeem(exchange(&a_code)).await;
-        let b = redeem(exchange(&b_code)).await;
+        let a = redeem(exchange(a_code.as_deref().unwrap())).await;
+        let b = redeem(exchange(b_code.as_deref().unwrap())).await;
         let expired = redeem(exchange(&expired_code)).await;
         let mismatched = redeem(exchange(&mismatched_code)).await;
         // Replaying a code can revoke its derived grant. Use a separate
@@ -1250,5 +1637,8 @@ mod tests {
         );
         task.abort();
         provider_task.abort();
+        if let Some((_, task)) = jwks {
+            task.abort();
+        }
     }
 }
