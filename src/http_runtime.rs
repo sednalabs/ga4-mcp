@@ -174,7 +174,9 @@ pub fn build_native_read_only_router(
         || server.upstream_token_header() != NATIVE_GOOGLE_HEADER
         || server.client.upstream_token_header() != NATIVE_GOOGLE_HEADER
     {
-        return Err(anyhow!("native OAuth requires strict stateless read-only request authority"));
+        return Err(anyhow!(
+            "native OAuth requires strict stateless read-only request authority"
+        ));
     }
     let dispatch = NativeGrantDispatch {
         authenticator: auth_layer.1.clone(),
