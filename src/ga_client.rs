@@ -1599,9 +1599,7 @@ pub(crate) fn parse_request_token_header_value(
 }
 
 fn validate_adc_access_token(token: String) -> Result<String, AnalyticsError> {
-    if token.is_empty()
-        || !token.bytes().all(|byte| (0x21..=0x7e).contains(&byte))
-    {
+    if token.is_empty() || !token.bytes().all(|byte| (0x21..=0x7e).contains(&byte)) {
         return Err(AnalyticsError::TokenProvider(
             "Google ADC returned an invalid access token".to_string(),
         ));
@@ -2794,11 +2792,17 @@ mod tests {
     fn adc_token_validation_rejects_malformed_credentials_without_disclosing_them() {
         let valid = "ya29.synthetic-token";
         assert_eq!(validate_adc_access_token(valid.to_string()).unwrap(), valid);
-        for invalid in ["", "secret with spaces", "secret\nvalue", "secret\rvalue", "é"] {
+        for invalid in [
+            "",
+            "secret with spaces",
+            "secret\nvalue",
+            "secret\rvalue",
+            "é",
+        ] {
             let error = validate_adc_access_token(invalid.to_string()).unwrap_err();
             assert_eq!(
                 error.to_string(),
-                "token provider failed: Google ADC returned an invalid access token"
+                "token provider error: Google ADC returned an invalid access token"
             );
         }
     }
