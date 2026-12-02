@@ -19,6 +19,7 @@
 pub mod auth_ux;
 mod bigquery;
 mod change_history;
+mod distributed_quota;
 pub mod config;
 pub mod contract;
 pub mod error;
