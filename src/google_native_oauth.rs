@@ -238,10 +238,15 @@ pub fn build_native_browser_read_only_router(
         || settings.auth.required_scopes[0] != MCP_READ_SCOPE
         || settings.auth.scopes_supported.len() != 1
         || settings.auth.scopes_supported[0] != MCP_READ_SCOPE
-        || config.clients.iter().any(|client| !read_only_request(&client.scopes))
+        || config
+            .clients
+            .iter()
+            .any(|client| !read_only_request(&client.scopes))
         || config.limits.grant_ttl > MAX_LOCAL_GRANT_TTL
     {
-        return Err(anyhow::anyhow!("invalid native read-only OAuth configuration"));
+        return Err(anyhow::anyhow!(
+            "invalid native read-only OAuth configuration"
+        ));
     }
     let client_ids: std::collections::HashSet<_> = config
         .clients
@@ -628,8 +633,8 @@ mod tests {
         use mcp_toolkit_auth::{
             AuthConfig, AuthMode,
             native_oauth::{
-                NativeAuthorizationRequest, NativeOAuthConfig, NativeOAuthLimits, NativePublicClient,
-                NativeTokenResponse,
+                NativeAuthorizationRequest, NativeOAuthConfig, NativeOAuthLimits,
+                NativePublicClient, NativeTokenResponse,
             },
         };
         use serde_json::{Value, json};
@@ -910,7 +915,10 @@ mod tests {
             metadata["revocation_endpoint"],
             format!("{ISSUER}/oauth/revoke")
         );
-        assert_eq!(metadata["code_challenge_methods_supported"], json!(["S256"]));
+        assert_eq!(
+            metadata["code_challenge_methods_supported"],
+            json!(["S256"])
+        );
         let protected: Value = browser_http
             .get(format!("{root}/.well-known/oauth-protected-resource/mcp"))
             .send()
@@ -993,7 +1001,14 @@ mod tests {
         // fixture so the two principals below remain valid.
         let replay_code = issue("google-replay", "fixture-refresh-a");
         let _replay_token = redeem(exchange(&replay_code)).await;
-        assert!(!exchange(&replay_code).send().await.unwrap().status().is_success());
+        assert!(
+            !exchange(&replay_code)
+                .send()
+                .await
+                .unwrap()
+                .status()
+                .is_success()
+        );
         let call = |token: &str| {
             http.post(&endpoint)
                 .bearer_auth(token)
