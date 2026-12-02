@@ -48,6 +48,7 @@ The server also includes:
 - `get_property_details`
 - `get_property_data_retention_settings`
 - `list_google_ads_links`
+- `list_bigquery_links`
 - `list_property_annotations`
 - `list_key_events`
 - `get_custom_dimensions_and_metrics`
@@ -71,6 +72,16 @@ and realtime scratchpad ingest support up to two named minute ranges.
 
 - `preview_report_request`
 - `check_report_compatibility`
+
+### Additional opt-in tools
+
+- `search_change_history_events` — elevated read-only `audit` profile.
+- `query_bigquery_export` — bounded aggregate export reports, local stdio `bigquery` profile; dry-run by default.
+- `create_reporting_data_annotation`, `create_custom_dimension`, `create_key_event` — trusted local stdio `mutation` profile only, with per-operation client approval.
+
+The complete developer schema includes these tools; live discovery and dispatch
+are filtered by the active profile. See the [tool guide](docs/TOOL_GUIDE.md) for
+scope, cost and approval requirements.
 
 ### Scratchpad tools (requires `scratchpad` profile)
 
@@ -104,7 +115,7 @@ Straight answer:
 - Non-interactive automation: use `config` with ADC, a service account, or an
   explicit refresh-token config.
 
-Required Google scope for all modes:
+Default Google scope for ordinary read/report modes (opt-in profiles have separate exact scope requirements below):
 
 - `https://www.googleapis.com/auth/analytics.readonly`
 
@@ -283,7 +294,13 @@ Set `GOOGLE_ANALYTICS_MCP_CAPABILITY_PROFILE` (or `--capability-profile`) to con
 - `read_only` (default): GA read/report tools only; all `scratchpad_*` tools are blocked.
 - `scratchpad`: GA read/report and scratchpad surface.
 - `audit`: GA read/report and configuration history (no scratchpad or GA mutations).
-  Requires explicit `GOOGLE_ANALYTICS_MCP_SCOPE=https://www.googleapis.com/auth/analytics.edit`.
+  Requires exact `GOOGLE_ANALYTICS_MCP_SCOPE=https://www.googleapis.com/auth/analytics.edit`.
+- `bigquery`: trusted local stdio only, configured credentials and the exact scope pair
+  `https://www.googleapis.com/auth/analytics.readonly https://www.googleapis.com/auth/bigquery.readonly`.
+  Operator-defined linked export project, billing project, location and maximum bytes are required.
+  Dry runs are the default; paid execution requires separate operator and caller opt-in.
+  The read-only credential cannot remotely cancel a job; the provider timeout is best effort.
+- `mutation`: trusted local stdio only, exact `analytics.edit`, config-only credentials, and per-operation client approval. No HTTP exposure. See the security model.
 
 Scratchpad sessions are not yet isolated by authenticated principal. Use stdio
 for scratchpad workflows, or a dedicated single-user loopback HTTP process with
@@ -291,8 +308,6 @@ for scratchpad workflows, or a dedicated single-user loopback HTTP process with
 and `GA4_MCP_ALLOW_LOCAL_SINGLE_USER_SCRATCHPAD_HTTP=1`. Never share or proxy
 that loopback scratchpad endpoint to other users. Other HTTP scratchpad
 configurations fail at startup; the read-only profile is unaffected.
-
-- `mutation`: trusted local stdio only, exact `analytics.edit`, config-only credentials, and per-operation client approval. No HTTP exposure. See the security model.
 
 Example enabling scratchpad:
 
@@ -423,11 +438,21 @@ All settings are available as CLI flags and env vars.
 - `GA4_MCP_AUTH_JTI_ENFORCE_BEARER`
 - `GA4_MCP_AUTH_CLOCK_SKEW_S`
 - `GA4_MCP_AUTH_STRICT_OAUTH`
+- `GA4_MCP_STATELESS_HTTP` (opt-in read-only JSON responses without legacy MCP transport sessions; request-only Google credentials)
+
+## Hosted qualification limits
+
+The ordinary external JWKS, introspection and delegation modes remain supported.
+Native browser OAuth with bound Google credentials has offline router/SDK fixtures,
+but the production HTTP entrypoint does not mount it. Grant custody and quotas
+are not durable across independent replicas; do not treat stateless transport
+as distributed authorization or enable shared scratchpads. See the
+[security model](docs/SECURITY_MODEL.md) for deployment restrictions.
 
 ## Security Posture
 
 - Read-only GA scope by default.
-- No GA mutation/write tools.
+- GA mutation tools are hidden and denied by default; only the explicit local stdio `mutation` profile permits the three guarded creation operations. The `audit` and `bigquery` profiles never authorize GA writes.
 - Input validation fails closed on malformed ids/arguments.
 - Capability profile gates scratchpad access.
 - Non-loopback HTTP requires explicit allow, TLS and `request_header` mode; server-owned Google credentials are local only.
