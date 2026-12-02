@@ -42,6 +42,11 @@ only when deliberately using the conventional shared ADC file, and set
 `GOOGLE_ANALYTICS_MCP_SHARED_ADC=true` or start the server with `--shared-adc`
 when the runtime should use that shared file.
 
+Configured conventional ADC uses Google's maintained authentication library with the
+configured Analytics scopes. It uses standard ADC sources rather than falling back
+to the active gcloud CLI identity. GA4-specific authorized-user credentials and
+request-only authentication retain their separate existing paths.
+
 If you are on SSH or a headless box, use:
 
 ```bash
