@@ -2580,6 +2580,7 @@ dependencies = [
  "pastey",
  "pin-project-lite",
  "rand 0.10.4",
+ "reqwest",
  "rmcp-macros",
  "schemars",
  "serde",

@@ -1120,6 +1120,66 @@ mod tests {
         assert!(!first.to_string().contains("only-b"));
         assert!(second.to_string().contains("only-b"));
         assert!(!second.to_string().contains("only-a"));
+        // Use the actual pinned RMCP client, rather than hand-crafted JSON,
+        // against the same OAuth-issued credentials and joined HTTP router.
+        async fn sdk_report(endpoint: &str, bearer: &str) -> Value {
+            use rmcp::{
+                ClientLifecycleMode, ClientServiceExt,
+                model::{CallToolRequestParams, ClientConfig, ProtocolVersion},
+                transport::{
+                    StreamableHttpClientTransport,
+                    streamable_http_client::StreamableHttpClientTransportConfig,
+                },
+            };
+
+            let http = reqwest::Client::builder()
+                .no_proxy()
+                .redirect(reqwest::redirect::Policy::none())
+                .timeout(Duration::from_secs(10))
+                .build()
+                .unwrap();
+            let transport = StreamableHttpClientTransport::with_client(
+                http,
+                StreamableHttpClientTransportConfig::with_uri(endpoint.to_owned())
+                    .auth_header(bearer),
+            );
+            let client = ClientConfig::default()
+                .serve_with_lifecycle(
+                    transport,
+                    ClientLifecycleMode::Discover {
+                        preferred_versions: vec![ProtocolVersion::V_2026_07_28],
+                    },
+                )
+                .await
+                .expect("authenticated SDK discovery");
+            let catalogue = client.list_tools(None).await.expect("SDK tools/list");
+            assert!(catalogue.tools.iter().any(|tool| tool.name == "run_report"));
+            let arguments = json!({
+                "property_id":"42",
+                "date_ranges":[{"start_date":"2026-01-01","end_date":"2026-01-01"}],
+                "dimensions":["country"],"metrics":["activeUsers"],"limit":1
+            });
+            let result = client
+                .call_tool(
+                    CallToolRequestParams::new("run_report")
+                        .with_arguments(arguments.as_object().unwrap().clone()),
+                )
+                .await
+                .expect("SDK reporting");
+            let payload = result.structured_content.expect("structured report");
+            assert_eq!(payload["ok"], true);
+            client.cancel().await.expect("SDK shutdown");
+            payload["data"].clone()
+        }
+
+        let (sdk_a, sdk_b) = tokio::join!(
+            sdk_report(&endpoint, a.access_token.expose_secret()),
+            sdk_report(&endpoint, b.access_token.expose_secret())
+        );
+        assert!(sdk_a.to_string().contains("only-a"));
+        assert!(!sdk_a.to_string().contains("only-b"));
+        assert!(sdk_b.to_string().contains("only-b"));
+        assert!(!sdk_b.to_string().contains("only-a"));
         for denied in [
             call(a.refresh_token.expose_secret()),
             call("fixture-access-a"),
@@ -1144,7 +1204,7 @@ mod tests {
                 axum::http::StatusCode::UNAUTHORIZED
             );
         }
-        assert_eq!(calls.load(Ordering::SeqCst), 2);
+        assert_eq!(calls.load(Ordering::SeqCst), 4);
         // Local refresh and revocation use the joined HTTP endpoints, not
         // direct store methods. A revoked token must not reach Google.
         let rotation = browser_http
@@ -1181,7 +1241,7 @@ mod tests {
                 .status(),
             axum::http::StatusCode::UNAUTHORIZED
         );
-        assert_eq!(calls.load(Ordering::SeqCst), 2);
+        assert_eq!(calls.load(Ordering::SeqCst), 4);
         assert!(
             report(call(b.access_token.expose_secret()))
                 .await
