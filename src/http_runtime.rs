@@ -143,6 +143,54 @@ pub(crate) fn build_http_router(
     settings: &HttpSettings,
     auth_layer: Option<(AuthSurfaceLayer, Arc<Authenticator>)>,
 ) -> Result<Router> {
+    build_http_router_inner(server, settings, auth_layer, None)
+}
+
+/// Assemble a contained, native OAuth read-only resource router for offline
+/// qualification. Production startup does not invoke this constructor until
+/// the complete browser flow, durable state and deployment gates are met.
+///
+/// # Errors
+/// Rejects stateful, elevated, ambient-credential or mismatched token posture.
+pub fn build_native_read_only_router(
+    server: AnalyticsMcp,
+    settings: &HttpSettings,
+    auth_layer: (AuthSurfaceLayer, Arc<Authenticator>),
+    store: Arc<
+        mcp_toolkit_auth::native_oauth::NativeOAuthStore<
+            crate::google_native_oauth::GoogleNativeCredentials,
+        >,
+    >,
+) -> Result<Router> {
+    use crate::config::{CapabilityProfile, UpstreamTokenSource};
+    use crate::google_native_oauth::{NATIVE_GOOGLE_HEADER, NativeGrantDispatch};
+
+    if !settings.auth.enabled
+        || !settings.stateless_http
+        || server.capability_profile() != CapabilityProfile::ReadOnly
+        || server.hosted_scratchpad.is_some()
+        || server.upstream_token_source() != UpstreamTokenSource::RequestHeader
+        || server.client.upstream_token_source() != UpstreamTokenSource::RequestHeader
+        || server.upstream_token_header() != NATIVE_GOOGLE_HEADER
+        || server.client.upstream_token_header() != NATIVE_GOOGLE_HEADER
+    {
+        return Err(anyhow!(
+            "native OAuth requires strict stateless read-only request authority"
+        ));
+    }
+    let dispatch = NativeGrantDispatch {
+        authenticator: auth_layer.1.clone(),
+        store,
+    };
+    build_http_router_inner(server, settings, Some(auth_layer), Some(dispatch))
+}
+
+fn build_http_router_inner(
+    server: AnalyticsMcp,
+    settings: &HttpSettings,
+    auth_layer: Option<(AuthSurfaceLayer, Arc<Authenticator>)>,
+    native: Option<crate::google_native_oauth::NativeGrantDispatch>,
+) -> Result<Router> {
     let server_factory = server.clone();
     let runtime = build_local_streamable_http_service(
         move || Ok(server_factory.clone()),
@@ -160,7 +208,12 @@ pub(crate) fn build_http_router(
     let router = Router::new()
         .route("/health", get(health))
         .nest_service("/mcp", mcp_service);
-    let router = if server.hosted_scratchpad.is_some() {
+    let router = if let Some(dispatch) = native {
+        router.layer(middleware::from_fn_with_state(
+            dispatch,
+            crate::google_native_oauth::dispatch_native_google_grant,
+        ))
+    } else if server.hosted_scratchpad.is_some() {
         let (_, authenticator) = auth_layer
             .as_ref()
             .ok_or_else(|| anyhow!("hosted scratchpad requires authenticated HTTP"))?;
