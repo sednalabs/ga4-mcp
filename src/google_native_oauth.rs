@@ -747,8 +747,7 @@ mod tests {
         "MlUg5Xo2D+V6xn8F1i/Gu94=\n",
         "-----END PRIVATE KEY-----\n",
     );
-    const SIGNED_FIXTURE_N: &str =
-        "24sqikj7SunYCb8QIDeo_a3WzLzUBzMpXQpgcIdB4S8MK77dfUnvVjysbbpwJ7-1rMf3tATt3OlUrEKrktPyNpV8zu7GpAl2SCLCZ8arucVt1nzBv7zbluz2xNOCN3flQyQno0ZnLiVYC_yNiqFL72tG0b3aK8HYmjYOak0-Uui_d5lRczyxN85qz0lpsJspdw6SiuymYoFnzJbg5pOJxv60oIRgaiXX2q4ASXG3MfOd-OUnvGum4NR45PuzaBtSUUo8KL8oe1fCH0qTumSvFE2tDmRK1M1GNQWJfVjvniMy2sAPkXaRN4EiRFpOG_AhiNB5johBm95ellvloCUSEw";
+    const SIGNED_FIXTURE_N: &str = "24sqikj7SunYCb8QIDeo_a3WzLzUBzMpXQpgcIdB4S8MK77dfUnvVjysbbpwJ7-1rMf3tATt3OlUrEKrktPyNpV8zu7GpAl2SCLCZ8arucVt1nzBv7zbluz2xNOCN3flQyQno0ZnLiVYC_yNiqFL72tG0b3aK8HYmjYOak0-Uui_d5lRczyxN85qz0lpsJspdw6SiuymYoFnzJbg5pOJxv60oIRgaiXX2q4ASXG3MfOd-OUnvGum4NR45PuzaBtSUUo8KL8oe1fCH0qTumSvFE2tDmRK1M1GNQWJfVjvniMy2sAPkXaRN4EiRFpOG_AhiNB5johBm95ellvloCUSEw";
     #[cfg(target_os = "linux")]
     const TLS_CA: &str = concat!(
         "-----BEGIN CERTIFICATE-----\n",
@@ -941,7 +940,10 @@ mod tests {
         async fn exchange(Form(form): Form<HashMap<String, String>>) -> Json<Value> {
             if form.get("grant_type").map(String::as_str) == Some("authorization_code") {
                 assert_eq!(form["client_id"], "fixture-provider-client");
-                assert_eq!(form["redirect_uri"], format!("{ISSUER}/oauth/provider/callback"));
+                assert_eq!(
+                    form["redirect_uri"],
+                    format!("{ISSUER}/oauth/provider/callback")
+                );
                 assert!(!form["code_verifier"].is_empty());
                 let (mode, nonce) = form["code"].split_once(':').unwrap();
                 let refresh = if mode == "b" {
@@ -950,7 +952,10 @@ mod tests {
                     "fixture-refresh-a"
                 };
                 let scope = if mode == "wrong-scope" {
-                    format!("{} https://www.googleapis.com/auth/analytics.edit", provider_scopes().join(" "))
+                    format!(
+                        "{} https://www.googleapis.com/auth/analytics.edit",
+                        provider_scopes().join(" ")
+                    )
                 } else {
                     provider_scopes().join(" ")
                 };
@@ -1281,7 +1286,11 @@ mod tests {
         let target = reqwest::Url::parse(start.headers()["location"].to_str().unwrap()).unwrap();
         assert_eq!(
             target.host_str(),
-            Some(if signed { "127.0.0.1" } else { "accounts.google.com" })
+            Some(if signed {
+                "127.0.0.1"
+            } else {
+                "accounts.google.com"
+            })
         );
         assert!(target.query_pairs().any(|(key, _)| key == "nonce"));
         assert!(start.headers().contains_key("set-cookie"));
@@ -1306,8 +1315,13 @@ mod tests {
             // Actual provider callback, HTTPS JWKS verification and explicit
             // consent. Neither principal is admitted by direct store calls.
             for mode in [
-                "wrong-issuer", "wrong-audience", "wrong-nonce", "bad-signature",
-                "wrong-scope", "a", "b",
+                "wrong-issuer",
+                "wrong-audience",
+                "wrong-nonce",
+                "bad-signature",
+                "wrong-scope",
+                "a",
+                "b",
             ] {
                 let response = browser_http
                     .get(format!("{root}/oauth/authorize"))
@@ -1325,14 +1339,16 @@ mod tests {
                     .await
                     .unwrap();
                 assert!(response.status().is_redirection());
-                let target = reqwest::Url::parse(
-                    response.headers()["location"].to_str().unwrap(),
-                )
-                .unwrap();
+                let target =
+                    reqwest::Url::parse(response.headers()["location"].to_str().unwrap()).unwrap();
                 assert_eq!(target.host_str(), Some("127.0.0.1"));
                 let params: HashMap<_, _> = target.query_pairs().into_owned().collect();
                 let cookie = response.headers()["set-cookie"]
-                    .to_str().unwrap().split(';').next().unwrap();
+                    .to_str()
+                    .unwrap()
+                    .split(';')
+                    .next()
+                    .unwrap();
                 let code = format!("{mode}:{}", params["nonce"]);
                 let callback = browser_http
                     .get(format!("{root}/oauth/provider/callback"))
@@ -1352,15 +1368,27 @@ mod tests {
                 }
                 assert_eq!(page.status(), axum::http::StatusCode::OK);
                 assert!(!page.headers().contains_key("location"));
-                let consent_cookie = page.headers().get_all("set-cookie").iter()
+                let consent_cookie = page
+                    .headers()
+                    .get_all("set-cookie")
+                    .iter()
                     .map(|h| h.to_str().unwrap())
-                    .find(|h| h.starts_with("__Host-mcp-consent-")).unwrap()
-                    .split(';').next().unwrap().to_owned();
+                    .find(|h| h.starts_with("__Host-mcp-consent-"))
+                    .unwrap()
+                    .split(';')
+                    .next()
+                    .unwrap()
+                    .to_owned();
                 let html = page.text().await.unwrap();
                 assert!(html.contains(if mode == "b" { "google-b" } else { "google-a" }));
                 assert!(!html.contains("fixture-initial-access"));
-                let handle = html.split("name=\"handle\" value=\"")
-                    .nth(1).unwrap().split('"').next().unwrap();
+                let handle = html
+                    .split("name=\"handle\" value=\"")
+                    .nth(1)
+                    .unwrap()
+                    .split('"')
+                    .next()
+                    .unwrap();
                 let decision = browser_http
                     .post(format!("{root}/oauth/consent"))
                     .header("origin", ISSUER)
@@ -1373,10 +1401,8 @@ mod tests {
                     continue;
                 }
                 assert!(approval.status().is_redirection());
-                let redirect = reqwest::Url::parse(
-                    approval.headers()["location"].to_str().unwrap(),
-                )
-                .unwrap();
+                let redirect =
+                    reqwest::Url::parse(approval.headers()["location"].to_str().unwrap()).unwrap();
                 let values: HashMap<_, _> = redirect.query_pairs().into_owned().collect();
                 assert_eq!(values["state"], mode);
                 if mode == "a" {
