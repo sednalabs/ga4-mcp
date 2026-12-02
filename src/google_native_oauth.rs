@@ -127,25 +127,38 @@ fn admit_provider_tokens(
     client: &OAuthClientConfig,
     subject: String,
     tokens: OAuthTokenSet,
+    exchange_started_at: Option<Instant>,
 ) -> Result<GoogleNativeCredentials, NativeOAuthError> {
     validate_strict_access_token_response(&tokens, &provider_scopes(), MAX_PROVIDER_ACCESS_TTL)
         .map_err(|_| NativeOAuthError::InvalidGrant)?;
     if subject.trim().is_empty() || tokens.refresh_token_expires_in == Some(0) {
         return Err(NativeOAuthError::InvalidGrant);
     }
+    let now = Instant::now();
+    let started = exchange_started_at
+        .filter(|started| *started <= now)
+        .ok_or(NativeOAuthError::InvalidGrant)?;
+    let custody_ttl = tokens
+        .refresh_token_expires_in
+        .map_or(MAX_LOCAL_GRANT_TTL, |seconds| {
+            MAX_LOCAL_GRANT_TTL.min(Duration::from_secs(seconds))
+        });
+    let expires = started
+        .checked_add(custody_ttl)
+        .filter(|deadline| *deadline > now)
+        .ok_or(NativeOAuthError::InvalidGrant)?;
     let refresh_token = tokens.refresh_token.ok_or(NativeOAuthError::InvalidGrant)?;
-    // Do not seed the cache with the initial access token: the verified
-    // exchange does not carry a conservative access-token start timestamp.
-    // The toolkit measures fresh exchanges from their start and serializes
-    // refresh/cache/rotation within this one grant.
+    // Do not seed the cache with the initial access token. Consent may be
+    // delayed, and the original exchange bounds this grant's custody.
+    // The toolkit serializes refresh/cache/rotation within this one grant.
     let config = OAuthRefreshConfig::new(client.clone(), refresh_token, provider_scopes())
         .map_err(|_| NativeOAuthError::InvalidGrant)?
         .with_strict_access_token_response(MAX_PROVIDER_ACCESS_TTL);
     let provider =
         RefreshTokenProvider::new(config).map_err(|_| NativeOAuthError::InvalidConfiguration)?;
-    let expires = Instant::now()
-        .checked_add(MAX_LOCAL_GRANT_TTL)
-        .ok_or(NativeOAuthError::InvalidGrant)?;
+    if Instant::now() >= expires {
+        return Err(NativeOAuthError::InvalidGrant);
+    }
     Ok(GoogleNativeCredentials {
         subject,
         provider,
@@ -182,6 +195,7 @@ impl NativeOidcBrowserLogin<GoogleNativeCredentials> for GoogleNativeLogin {
         requested_scopes: &BTreeSet<String>,
         exchange: VerifiedOidcExchange,
     ) -> Result<ApprovedOidcLogin<GoogleNativeCredentials>, NativeOAuthError> {
+        let exchange_started_at = exchange.exchange_started_at();
         let (issuer, subject, tokens) = exchange.into_parts();
         if issuer != GOOGLE_ISSUER
             || subject.trim().is_empty()
@@ -191,7 +205,12 @@ impl NativeOidcBrowserLogin<GoogleNativeCredentials> for GoogleNativeLogin {
         }
         Ok(ApprovedOidcLogin {
             approved_scopes: requested_scopes.clone(),
-            credentials: Arc::new(admit_provider_tokens(&self.client, subject, tokens)?),
+            credentials: Arc::new(admit_provider_tokens(
+                &self.client,
+                subject,
+                tokens,
+                exchange_started_at,
+            )?),
         })
     }
 }
@@ -453,6 +472,49 @@ mod tests {
         }
     }
 
+    fn admit_fixture_tokens(
+        client: &OAuthClientConfig,
+        subject: String,
+        tokens: OAuthTokenSet,
+    ) -> Result<GoogleNativeCredentials, NativeOAuthError> {
+        admit_provider_tokens(client, subject, tokens, Some(Instant::now()))
+    }
+
+    #[test]
+    fn provider_custody_is_bounded_from_exchange_not_consent() {
+        let login = GoogleNativeLogin::from_client_json(CLIENT, CALLBACK).expect("web fixture");
+        let started = Instant::now() - Duration::from_secs(5);
+        let admit = |tokens, observation| {
+            admit_provider_tokens(
+                &login.client,
+                "fixture-subject".to_owned(),
+                tokens,
+                observation,
+            )
+        };
+        let mut tokens = fixture_tokens();
+        tokens.refresh_token_expires_in = Some(60);
+        let bounded = admit(tokens, Some(started)).expect("bounded custody");
+        assert_eq!(bounded.expires, started + Duration::from_secs(60));
+        let default = admit(fixture_tokens(), Some(started)).expect("local ceiling");
+        assert_eq!(default.expires, started + MAX_LOCAL_GRANT_TTL);
+        let mut tokens = fixture_tokens();
+        tokens.refresh_token_expires_in = Some(u64::MAX);
+        let capped = admit(tokens, Some(started)).expect("capped provider lifetime");
+        assert_eq!(capped.expires, started + MAX_LOCAL_GRANT_TTL);
+        let mut tokens = fixture_tokens();
+        tokens.refresh_token_expires_in = Some(1);
+        assert!(admit(tokens, Some(started)).is_err());
+        assert!(admit(fixture_tokens(), None).is_err());
+        assert!(
+            admit(
+                fixture_tokens(),
+                Some(Instant::now() + Duration::from_secs(60))
+            )
+            .is_err()
+        );
+    }
+
     #[test]
     fn prepares_only_registered_read_only_oidc_transaction() {
         let login = GoogleNativeLogin::from_client_json(CLIENT, CALLBACK).expect("web fixture");
@@ -502,7 +564,7 @@ mod tests {
     fn rejects_missing_elevated_or_invalid_provider_authority() {
         let login = GoogleNativeLogin::from_client_json(CLIENT, CALLBACK).expect("web fixture");
         let admit =
-            |tokens| admit_provider_tokens(&login.client, "fixture-subject".to_owned(), tokens);
+            |tokens| admit_fixture_tokens(&login.client, "fixture-subject".to_owned(), tokens);
         let mut tokens = fixture_tokens();
         tokens.scope = None;
         assert!(admit(tokens).is_err());
@@ -586,11 +648,11 @@ mod tests {
             format!("http://{address}/token"),
         )
         .expect("loopback client");
-        let first = admit_provider_tokens(&client, "first-subject".to_owned(), fixture_tokens())
+        let first = admit_fixture_tokens(&client, "first-subject".to_owned(), fixture_tokens())
             .expect("first grant");
         let mut tokens = fixture_tokens();
         tokens.refresh_token = Some(SecretString::new("second-refresh"));
-        let mut second = admit_provider_tokens(&client, "second-subject".to_owned(), tokens)
+        let mut second = admit_fixture_tokens(&client, "second-subject".to_owned(), tokens)
             .expect("second grant");
         assert_eq!(first.subject(), "first-subject");
         assert_eq!(second.subject(), "second-subject");
@@ -622,7 +684,7 @@ mod tests {
         assert!(second.access_token().await.is_err());
         let mut tokens = fixture_tokens();
         tokens.refresh_token = Some(SecretString::new("unknown-refresh"));
-        let denied = admit_provider_tokens(&client, "denied-subject".to_owned(), tokens)
+        let denied = admit_fixture_tokens(&client, "denied-subject".to_owned(), tokens)
             .expect("admitted fixture");
         assert!(denied.access_token().await.is_err());
         server.abort();
@@ -813,7 +875,7 @@ mod tests {
             let mut tokens = fixture_tokens();
             tokens.refresh_token = Some(SecretString::new(refresh));
             let credentials =
-                admit_provider_tokens(&provider_client, subject.to_owned(), tokens).unwrap();
+                admit_fixture_tokens(&provider_client, subject.to_owned(), tokens).unwrap();
             let pending = store
                 .begin(NativeAuthorizationRequest {
                     client_id: "fixture-client".to_owned(),
@@ -845,7 +907,7 @@ mod tests {
             let mut tokens = fixture_tokens();
             tokens.refresh_token = Some(SecretString::new("fixture-refresh-a"));
             let credentials =
-                admit_provider_tokens(&provider_client, "google-a".to_owned(), tokens).unwrap();
+                admit_fixture_tokens(&provider_client, "google-a".to_owned(), tokens).unwrap();
             let pending = store
                 .begin(NativeAuthorizationRequest {
                     client_id: "fixture-client".to_owned(),
