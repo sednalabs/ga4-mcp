@@ -265,9 +265,8 @@ mod tests {
     #[test]
     fn rejects_missing_elevated_or_invalid_provider_authority() {
         let login = GoogleNativeLogin::from_client_json(CLIENT, CALLBACK).expect("web fixture");
-        let admit = |tokens| {
-            admit_provider_tokens(&login.client, "fixture-subject".to_owned(), tokens)
-        };
+        let admit =
+            |tokens| admit_provider_tokens(&login.client, "fixture-subject".to_owned(), tokens);
         let mut tokens = fixture_tokens();
         tokens.scope = None;
         assert!(admit(tokens).is_err());
@@ -313,16 +312,12 @@ mod tests {
         async fn exchange(Form(form): Form<HashMap<String, String>>) -> Json<serde_json::Value> {
             let refresh = form.get("refresh_token").map(String::as_str);
             let (access, rotation, scope) = match refresh {
-                Some("fixture-refresh-token") => (
-                    "first-access",
-                    "first-rotated",
-                    provider_scopes().join(" "),
-                ),
-                Some("first-rotated") => (
-                    "first-next",
-                    "first-rotated",
-                    provider_scopes().join(" "),
-                ),
+                Some("fixture-refresh-token") => {
+                    ("first-access", "first-rotated", provider_scopes().join(" "))
+                }
+                Some("first-rotated") => {
+                    ("first-next", "first-rotated", provider_scopes().join(" "))
+                }
                 Some("second-refresh") => (
                     "second-access",
                     "second-rotated",
