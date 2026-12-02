@@ -485,7 +485,12 @@ mod tests {
         let login = GoogleNativeLogin::from_client_json(CLIENT, CALLBACK).expect("web fixture");
         let started = Instant::now() - Duration::from_secs(5);
         let admit = |tokens, observation| {
-            admit_provider_tokens(&login.client, "fixture-subject".to_owned(), tokens, observation)
+            admit_provider_tokens(
+                &login.client,
+                "fixture-subject".to_owned(),
+                tokens,
+                observation,
+            )
         };
         let mut tokens = fixture_tokens();
         tokens.refresh_token_expires_in = Some(60);
@@ -501,7 +506,13 @@ mod tests {
         tokens.refresh_token_expires_in = Some(1);
         assert!(admit(tokens, Some(started)).is_err());
         assert!(admit(fixture_tokens(), None).is_err());
-        assert!(admit(fixture_tokens(), Some(Instant::now() + Duration::from_secs(60))).is_err());
+        assert!(
+            admit(
+                fixture_tokens(),
+                Some(Instant::now() + Duration::from_secs(60))
+            )
+            .is_err()
+        );
     }
 
     #[test]
