@@ -153,7 +153,8 @@ fn admit_provider_tokens(
     // The toolkit serializes refresh/cache/rotation within this one grant.
     let config = OAuthRefreshConfig::new(client.clone(), refresh_token, provider_scopes())
         .map_err(|_| NativeOAuthError::InvalidGrant)?
-        .with_strict_access_token_response(MAX_PROVIDER_ACCESS_TTL);
+        .with_strict_access_token_response(MAX_PROVIDER_ACCESS_TTL)
+        .with_refresh_authority_deadline(expires);
     let provider =
         RefreshTokenProvider::new(config).map_err(|_| NativeOAuthError::InvalidConfiguration)?;
     if Instant::now() >= expires {
@@ -722,7 +723,16 @@ mod tests {
         const CHALLENGE: &str = "E9Melhoa2OwvFrEMTJguCHaoeK1t8URWbuGJSstw-cM";
 
         async fn exchange(Form(form): Form<HashMap<String, String>>) -> Json<Value> {
-            let access = match form.get("refresh_token").map(String::as_str) {
+            let refresh = form.get("refresh_token").map(String::as_str);
+            if refresh == Some("fixture-refresh-expired") {
+                return Json(json!({
+                    "access_token":"fixture-access-expired","expires_in":300,
+                    "refresh_token":"fixture-expired-rotation",
+                    "refresh_token_expires_in":0,
+                    "scope":provider_scopes().join(" "),"token_type":"Bearer"
+                }));
+            }
+            let access = match refresh {
                 Some("fixture-refresh-a") => "fixture-access-a",
                 Some("fixture-refresh-b") => "fixture-access-b",
                 _ => panic!("unexpected fixture refresh"),
@@ -903,6 +913,7 @@ mod tests {
         };
         let a_code = issue("google-a", "fixture-refresh-a");
         let b_code = issue("google-b", "fixture-refresh-b");
+        let expired_code = issue("google-expired", "fixture-refresh-expired");
         let mismatched_code = {
             let mut tokens = fixture_tokens();
             tokens.refresh_token = Some(SecretString::new("fixture-refresh-a"));
@@ -1058,6 +1069,7 @@ mod tests {
         }
         let a = redeem(exchange(&a_code)).await;
         let b = redeem(exchange(&b_code)).await;
+        let expired = redeem(exchange(&expired_code)).await;
         let mismatched = redeem(exchange(&mismatched_code)).await;
         // Replaying a code can revoke its derived grant. Use a separate
         // fixture so the two principals below remain valid.
@@ -1120,6 +1132,19 @@ mod tests {
                 axum::http::StatusCode::UNAUTHORIZED
             );
         }
+        // A provider rotation with zero remaining authority must deny the
+        // current and subsequent MCP requests, without touching the Data API.
+        for _ in 0..2 {
+            assert_eq!(
+                call(expired.access_token.expose_secret())
+                    .send()
+                    .await
+                    .unwrap()
+                    .status(),
+                axum::http::StatusCode::UNAUTHORIZED
+            );
+        }
+        assert_eq!(calls.load(Ordering::SeqCst), 2);
         // Local refresh and revocation use the joined HTTP endpoints, not
         // direct store methods. A revoked token must not reach Google.
         let rotation = browser_http
