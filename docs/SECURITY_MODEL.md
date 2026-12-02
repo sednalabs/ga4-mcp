@@ -2,8 +2,9 @@
 
 `ga4-mcp` is designed as a read-first Google Analytics MCP server. The
 default posture is conservative: read-only Google scopes, fail-closed input
-validation, no GA mutation tools, and no standard elicitation requirement for
-ordinary read-only flows.
+validation, no GA mutation tools in the default profile, and no standard
+elicitation requirement for ordinary read-only flows. The explicit local
+mutation profile is a separate approval-gated capability.
 
 ## Trust Boundaries
 
@@ -64,6 +65,12 @@ layer handles them.
 
 - `read_only` is the default and exposes GA read/report tools only.
 - `scratchpad` adds local DuckDB scratchpad tools for analysis workflows.
+- `audit` adds bounded configuration-history reads with the exact `analytics.edit` scope.
+- `bigquery` adds bounded aggregate event-export queries in trusted local stdio with the exact Analytics and BigQuery read-only scopes.
+- `mutation` permits only three explicitly approved create operations in trusted local stdio with config-only credentials and the exact `analytics.edit` scope.
+
+Live discovery and dispatch enforce the profile; the full developer catalogue
+is not an authorization list.
 
 Scratchpad tools do not add GA write capabilities. They do add local state, so
 operators should treat scratchpad session contents and exported evidence bundles
@@ -117,8 +124,8 @@ before production use. Scratchpad HTTP containment is unchanged.
 
 ## Shared scratchpad substrate
 
-GA4 consumes the landed toolkit scratchpad revision `b2c2de4336cd1031e57bc63fcfdbfa17f54f7595`. Its shared
-manager provides private per-generation database storage, quotas and optional
+GA4 consumes the toolkit scratchpad substrate through the immutable revision
+pinned in the root `Cargo.toml` and `Cargo.lock`. Its shared manager provides private per-generation database storage, quotas and optional
 exact identity scopes. GA4 keeps the configured policy-runtime decision as a
 second query gate and preserves its Contract V1 error taxonomy and existing
 provider-specific column normalization. The old GA4 copy of the lifecycle
@@ -155,6 +162,18 @@ native TLS, allowed hosts/CIDRs and inbound auth for shared deployments;
 loopback must not be exposed through an untrusted reverse proxy. Replicas must
 use consistent configuration and credential boundaries. Two-replica live
 qualification is required before claiming production horizontal scaling.
+
+## Native browser OAuth (offline qualification only)
+
+The native authorization-code/PKCE, consent, signed Google OIDC callback and
+per-grant provider refresh flow is exercised through a contained read-only
+router, including independently authenticated MCP SDK clients. The production
+HTTP entrypoint does not invoke that constructor. Native grants, pending
+browser state and upstream refresh custody remain process-local; restart and
+cross-replica revocation/rotation are not qualified. No native production
+activation, credential fallback or elevated scope is implied. Continue using
+the documented external inbound authentication modes with separate Google
+request credentials for hosted read-only deployments.
 
 ## Elevated audit profile
 

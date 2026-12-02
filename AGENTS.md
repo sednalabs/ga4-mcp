@@ -6,7 +6,7 @@
 
 ## Operating intent
 
-- Keep GA4 integration modular and read-only.
+- Keep GA4 integration modular and read-only by default. Preserve separate, opt-in capability profiles and never expand their authority implicitly.
 - Preserve parity of core tool names with the Google Analytics MCP implementation where practical.
 - Keep runtime fast for spawn-per-request workflows.
 - Keep response envelopes in Contract V1 form (`ok/data/meta` or `ok/error/meta`) for all tools.
@@ -31,9 +31,9 @@
 - Do not add write/mutate GA operations without explicit approval.
 - Keep OAuth scope read-only by default.
 - Fail closed on invalid property ids and malformed filter/report arguments.
-- Respect capability profile gates (`read_only` default, `scratchpad` elevated) and fail closed on blocked tools.
+- Respect capability profile gates (`read_only` default; `scratchpad`, `audit`, `bigquery`, and `mutation` opt-in) and fail closed on blocked tools. The local mutation profile requires exact edit scope, configured credentials and client approval; BigQuery execution requires separate operator and caller opt-in. Never perform live mutations or billable queries in tests.
 - Do not require interactive elicitation for standard read-only flows; reserve elicitation for explicitly approved high-risk operations.
-- Never log bearer tokens or raw credentials.
+- Never log bearer tokens or raw credentials. Do not enable native hosted OAuth or shared HTTP scratchpads until durable custody, distributed limits and deployment isolation are qualified.
 
 ## Quality bar
 
