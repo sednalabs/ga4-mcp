@@ -196,6 +196,97 @@ impl NativeOidcBrowserLogin<GoogleNativeCredentials> for GoogleNativeLogin {
     }
 }
 
+
+pub(crate) const NATIVE_GOOGLE_HEADER: &str = "x-ga4-native-google-token";
+
+/// Resource-server bridge for a contained native OAuth router. The local
+/// bearer token is never an upstream credential.
+#[derive(Clone)]
+pub(crate) struct NativeGrantDispatch {
+    pub(crate) authenticator: Arc<mcp_toolkit_auth::Authenticator>,
+    pub(crate) store: Arc<mcp_toolkit_auth::native_oauth::NativeOAuthStore<GoogleNativeCredentials>>,
+}
+
+pub(crate) async fn dispatch_native_google_grant(
+    axum::extract::State(state): axum::extract::State<NativeGrantDispatch>,
+    mut request: axum::extract::Request,
+    next: axum::middleware::Next,
+) -> axum::response::Response {
+    use axum::http::{Method, StatusCode, header::AUTHORIZATION};
+    use axum::response::IntoResponse;
+    use mcp_toolkit_auth::surface::consume_verified_auth_surface_request_from_request;
+
+    let path = request.uri().path();
+    if path != "/mcp" && !path.starts_with("/mcp/") {
+        return next.run(request).await;
+    }
+    let deny = || StatusCode::UNAUTHORIZED.into_response();
+    if request.method() != Method::POST
+        || request.headers().contains_key("mcp-session-id")
+        || request.headers().contains_key(NATIVE_GOOGLE_HEADER)
+    {
+        return deny();
+    }
+    let Some(verified) =
+        consume_verified_auth_surface_request_from_request(&request, &state.authenticator)
+    else {
+        return deny();
+    };
+    let (Some(auth), Some(surface)) = (verified.auth(), verified.surface()) else {
+        return deny();
+    };
+    let mut headers = request.headers().get_all(AUTHORIZATION).iter();
+    let Some((scheme, token)) = headers
+        .next()
+        .and_then(|value| value.to_str().ok())
+        .and_then(|value| value.split_once(' '))
+    else {
+        return deny();
+    };
+    if headers.next().is_some()
+        || !scheme.eq_ignore_ascii_case("Bearer")
+        || token.is_empty()
+        || token.bytes().any(|byte| byte.is_ascii_whitespace())
+    {
+        return deny();
+    }
+    let Ok(grant) = state.store.verified_grant(token) else {
+        return deny();
+    };
+    if auth.subject.as_deref() != Some(grant.subject.as_str())
+        || auth.azp.as_deref() != Some(grant.client_id.as_str())
+        || grant.resource != surface.resource_url
+        || grant.credentials.subject() != grant.subject
+        || !read_only_request(&grant.scopes)
+    {
+        return deny();
+    }
+    let Ok(upstream) = grant.credentials.access_token().await else {
+        return deny();
+    };
+    // A revocation or local access rotation during the upstream exchange
+    // must not leave the captured credential usable for a new dispatch.
+    let Ok(current) = state.store.verified_grant(token) else {
+        return deny();
+    };
+    if !Arc::ptr_eq(&current.credentials, &grant.credentials)
+        || current.subject != grant.subject
+        || current.client_id != grant.client_id
+        || current.resource != grant.resource
+        || current.scopes != grant.scopes
+    {
+        return deny();
+    }
+    let Ok(mut header) = axum::http::HeaderValue::from_str(upstream.expose_secret()) else {
+        return deny();
+    };
+    header.set_sensitive(true);
+    // A trusted request-only header feeds the existing strict request-token
+    // dispatch path. A client-supplied value was rejected above, not replaced.
+    request.headers_mut().insert(NATIVE_GOOGLE_HEADER, header);
+    next.run(request).await
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -391,4 +482,358 @@ mod tests {
         assert!(denied.access_token().await.is_err());
         server.abort();
     }
+    #[tokio::test]
+    async fn native_grants_dispatch_distinct_credentials_to_real_mcp_tools() {
+        use axum::{Form, Json, Router, routing::post};
+        use mcp_toolkit_auth::{
+            AuthConfig, AuthMode, Authenticator,
+            native_oauth::{
+                NativeAuthorizationRequest, NativeOAuthConfig, NativeOAuthLimits,
+                NativeOAuthStore, NativePublicClient, NativeTokenResponse,
+            },
+            surface::{AuthSurfaceConfig, AuthSurfaceLayer, IssuerEntry},
+        };
+        use serde_json::{Value, json};
+        use std::collections::{HashMap, HashSet};
+        use std::net::SocketAddr;
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        use crate::{
+            config::{CapabilityProfile, Settings, UpstreamTokenSource},
+            ga_client::AnalyticsApiClient,
+            http_config::{HttpAuthSettings, HttpSettings},
+            scratchpad::{
+                DuckDbEngine, ScratchpadSessionConfig, ScratchpadSessionManager,
+                SharedScratchpadEngine,
+            },
+            server::AnalyticsMcp,
+        };
+
+        const ISSUER: &str = "https://native.fixture.test";
+        const RESOURCE: &str = "https://native.fixture.test/mcp";
+        const REDIRECT: &str = "http://127.0.0.1:5555/callback";
+        const VERIFIER: &str = "dBjftJeZ4CVP-mB92K27uhbUJU1p1r_wW1gFWFOEjXk";
+        const CHALLENGE: &str = "E9Melhoa2OwvFrEMTJguCHaoeK1t8URWbuGJSstw-cM";
+
+        async fn exchange(Form(form): Form<HashMap<String, String>>) -> Json<Value> {
+            let access = match form.get("refresh_token").map(String::as_str) {
+                Some("fixture-refresh-a") => "fixture-access-a",
+                Some("fixture-refresh-b") => "fixture-access-b",
+                _ => panic!("unexpected fixture refresh"),
+            };
+            Json(json!({
+                "access_token":access,"expires_in":300,
+                "scope":provider_scopes().join(" "),"token_type":"Bearer"
+            }))
+        }
+        let calls = Arc::new(AtomicUsize::new(0));
+        let report_calls = calls.clone();
+        let provider = Router::new().route("/token", post(exchange)).route(
+            "/v1beta/properties/{report}",
+            post(move |headers: axum::http::HeaderMap, Json(_): Json<Value>| {
+                let report_calls = report_calls.clone();
+                async move {
+                    report_calls.fetch_add(1, Ordering::SeqCst);
+                    let marker = match headers.get("authorization").unwrap().to_str().unwrap() {
+                        "Bearer fixture-access-a" => "only-a",
+                        "Bearer fixture-access-b" => "only-b",
+                        _ => panic!("unexpected provider credential"),
+                    };
+                    Json(json!({
+                        "dimensionHeaders":[{"name":"country"}],
+                        "metricHeaders":[{"name":"activeUsers","type":"TYPE_INTEGER"}],
+                        "rows":[{"dimensionValues":[{"value":marker}],
+                                 "metricValues":[{"value":"1"}]}],"rowCount":1
+                    }))
+                }
+            }),
+        );
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let provider_url = format!("http://{}", listener.local_addr().unwrap());
+        let provider_task = tokio::spawn(async move {
+            axum::serve(listener, provider).await.unwrap();
+        });
+        let provider_client = OAuthClientConfig::new_allow_insecure_loopback(
+            "fixture-provider-client",
+            None,
+            format!("{provider_url}/auth"),
+            format!("{provider_url}/token"),
+        )
+        .unwrap();
+        let scopes = BTreeSet::from([MCP_READ_SCOPE.to_owned()]);
+        let store = Arc::new(
+            NativeOAuthStore::new(NativeOAuthConfig {
+                issuer: ISSUER.to_owned(),
+                resource: RESOURCE.to_owned(),
+                clients: vec![NativePublicClient {
+                    client_id: "fixture-client".to_owned(),
+                    redirect_uris: vec![REDIRECT.to_owned()],
+                    scopes: scopes.clone(),
+                }],
+                limits: NativeOAuthLimits {
+                    max_pending: 8,
+                    max_grants: 8,
+                    pending_ttl: Duration::from_secs(60),
+                    code_ttl: Duration::from_secs(30),
+                    access_ttl: Duration::from_secs(60),
+                    grant_ttl: Duration::from_secs(300),
+                },
+            })
+            .unwrap(),
+        );
+        let issue = |subject: &str, refresh: &str| -> NativeTokenResponse {
+            let mut tokens = fixture_tokens();
+            tokens.refresh_token = Some(SecretString::new(refresh));
+            let credentials =
+                admit_provider_tokens(&provider_client, subject.to_owned(), tokens).unwrap();
+            let pending = store
+                .begin(NativeAuthorizationRequest {
+                    client_id: "fixture-client".to_owned(),
+                    redirect_uri: REDIRECT.to_owned(),
+                    resource: RESOURCE.to_owned(),
+                    state: "fixture-state".to_owned(),
+                    scopes: scopes.clone(),
+                    s256_challenge: CHALLENGE.to_owned(),
+                })
+                .unwrap();
+            let redirect = store
+                .complete(
+                    pending.expose_secret(),
+                    subject.to_owned(),
+                    &scopes,
+                    Arc::new(credentials),
+                )
+                .unwrap();
+            let url = reqwest::Url::parse(redirect.expose_secret()).unwrap();
+            let code = url
+                .query_pairs()
+                .find(|(key, _)| key == "code")
+                .unwrap()
+                .1
+                .into_owned();
+            store
+                .exchange_code("fixture-client", REDIRECT, RESOURCE, &code, VERIFIER)
+                .unwrap()
+        };
+        let a = issue("google-a", "fixture-refresh-a");
+        let b = issue("google-b", "fixture-refresh-b");
+        let mismatched = {
+            let mut tokens = fixture_tokens();
+            tokens.refresh_token = Some(SecretString::new("fixture-refresh-a"));
+            let credentials =
+                admit_provider_tokens(&provider_client, "google-a".to_owned(), tokens).unwrap();
+            let pending = store
+                .begin(NativeAuthorizationRequest {
+                    client_id: "fixture-client".to_owned(),
+                    redirect_uri: REDIRECT.to_owned(),
+                    resource: RESOURCE.to_owned(),
+                    state: "fixture-mismatch".to_owned(),
+                    scopes: scopes.clone(),
+                    s256_challenge: CHALLENGE.to_owned(),
+                })
+                .unwrap();
+            let redirect = store
+                .complete(
+                    pending.expose_secret(),
+                    "google-b".to_owned(),
+                    &scopes,
+                    Arc::new(credentials),
+                )
+                .unwrap();
+            let code = reqwest::Url::parse(redirect.expose_secret())
+                .unwrap()
+                .query_pairs()
+                .find(|(key, _)| key == "code")
+                .unwrap()
+                .1
+                .into_owned();
+            store
+                .exchange_code("fixture-client", REDIRECT, RESOURCE, &code, VERIFIER)
+                .unwrap()
+        };
+
+        let auth_config = AuthConfig {
+            mode: AuthMode::Introspection,
+            strict_oauth: true,
+            issuer: Some(ISSUER.to_owned()),
+            audience: Some(RESOURCE.to_owned()),
+            actor_claim: "sub".to_owned(),
+            required_scopes: vec![MCP_READ_SCOPE.to_owned()],
+            introspection_cache_ttl_s: 0.0,
+            jti_ttl_s: 0.0,
+            jti_cache_size: 0,
+            ..Default::default()
+        };
+        let authenticator = Arc::new(
+            Authenticator::new_with_local_token_verifier(auth_config.clone(), store.clone())
+                .unwrap(),
+        );
+        let layer = AuthSurfaceLayer::from_config(AuthSurfaceConfig::single_issuer(
+            ISSUER.to_owned(),
+            IssuerEntry {
+                resource_path: "/mcp".to_owned(),
+                issuer: ISSUER.to_owned(),
+                authorization_endpoint: format!("{ISSUER}/oauth/authorize"),
+                token_endpoint: format!("{ISSUER}/oauth/token"),
+                registration_endpoint: None,
+                jwks_uri: None,
+                introspection_endpoint: None,
+                device_authorization_endpoint: None,
+                grant_types_supported: None,
+                client_id_metadata_document_supported: None,
+                token_endpoint_auth_methods_supported: None,
+                code_challenge_methods_supported: None,
+                realm: "fixture".to_owned(),
+                scopes_supported: vec![MCP_READ_SCOPE.to_owned()],
+                allowed_client_ids: HashSet::new(),
+                authenticator: authenticator.clone(),
+                resource_url_override: Some(RESOURCE.to_owned()),
+            },
+        ))
+        .unwrap();
+        let settings = Settings {
+            analytics_scope: crate::config::DEFAULT_ANALYTICS_SCOPE.to_owned(),
+            admin_base_url: "https://analyticsadmin.googleapis.com".to_owned(),
+            data_base_url: "https://analyticsdata.googleapis.com".to_owned(),
+            http_timeout: Duration::from_secs(2),
+            max_page_size: 100,
+            max_pages: 2,
+            user_agent: "ga4-native-dispatch-fixture".to_owned(),
+            oauth_client_secret_json: None,
+            oauth_refresh_token: None,
+            upstream_token_source: UpstreamTokenSource::RequestHeader,
+            upstream_token_header: NATIVE_GOOGLE_HEADER.to_owned(),
+            quota_project: Some("operator-fixture".to_owned()),
+            shared_adc: false,
+            scratchpad_session_ttl: Duration::from_secs(60),
+            scratchpad_max_sessions: 3,
+            scratchpad_max_tables_per_session: 4,
+            scratchpad_max_rows_per_session: 100,
+            scratchpad_max_memory_mb: 128,
+            scratchpad_query_timeout: Duration::from_secs(2),
+            scratchpad_max_sql_bytes: 4096,
+            capability_profile: CapabilityProfile::ReadOnly,
+            print_tools: false,
+            print_tool_schema: false,
+            command: None,
+        };
+        let mut client = AnalyticsApiClient::from_settings(&settings).await.unwrap();
+        client.install_report_fixture(&provider_url);
+        let engine: SharedScratchpadEngine = Arc::new(DuckDbEngine::new().unwrap());
+        let root = Arc::new(
+            ScratchpadSessionManager::new(
+                engine,
+                ScratchpadSessionConfig::new(Duration::from_secs(60), 3, 4, 100, 128),
+            )
+            .unwrap(),
+        );
+        let server = AnalyticsMcp::new(
+            Arc::new(client),
+            root,
+            CapabilityProfile::ReadOnly,
+            UpstreamTokenSource::RequestHeader,
+            NATIVE_GOOGLE_HEADER.to_owned(),
+        );
+        let http_settings = HttpSettings {
+            bind_addr: "127.0.0.1:0".parse().unwrap(),
+            allow_non_loopback: false,
+            allow_local_single_user_scratchpad_http: false,
+            allowed_hosts: HashSet::from(["127.0.0.1".to_owned()]),
+            allowed_cidrs: vec!["127.0.0.1/32".parse().unwrap()],
+            tls_cert_path: None,
+            tls_key_path: None,
+            auth: HttpAuthSettings {
+                enabled: true,
+                realm: "fixture".to_owned(),
+                resource_url: Some(RESOURCE.to_owned()),
+                issuer: Some(ISSUER.to_owned()),
+                required_scopes: vec![MCP_READ_SCOPE.to_owned()],
+                scopes_supported: vec![MCP_READ_SCOPE.to_owned()],
+                allowed_client_ids: Vec::new(),
+                auth_config,
+            },
+            stateless_http: true,
+        };
+        let app = crate::http_runtime::build_native_read_only_router(
+            server,
+            &http_settings,
+            (layer, authenticator),
+            store.clone(),
+        )
+        .unwrap();
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let endpoint = format!("http://{}/mcp", listener.local_addr().unwrap());
+        let task = tokio::spawn(async move {
+            axum::serve(
+                listener,
+                app.into_make_service_with_connect_info::<SocketAddr>(),
+            )
+            .await
+            .unwrap();
+        });
+        let http = reqwest::Client::builder()
+            .no_proxy()
+            .timeout(Duration::from_secs(10))
+            .build()
+            .unwrap();
+        let call = |token: &str| {
+            http.post(&endpoint)
+                .bearer_auth(token)
+                .header("accept", "application/json, text/event-stream")
+                .header("mcp-protocol-version", "2026-07-28")
+                .header("mcp-method", "tools/call")
+                .header("mcp-name", "run_report")
+                .json(&json!({
+                    "jsonrpc":"2.0","id":1,"method":"tools/call",
+                    "params":{"name":"run_report","arguments":{
+                        "property_id":"42",
+                        "date_ranges":[{"start_date":"2026-01-01","end_date":"2026-01-01"}],
+                        "dimensions":["country"],"metrics":["activeUsers"],"limit":1
+                    },"_meta":{
+                        "io.modelcontextprotocol/protocolVersion":"2026-07-28",
+                        "io.modelcontextprotocol/clientInfo":{"name":"fixture","version":"1"},
+                        "io.modelcontextprotocol/clientCapabilities":{}
+                    }}
+                }))
+        };
+        async fn report(request: reqwest::RequestBuilder) -> Value {
+            let response = request.send().await.unwrap();
+            assert_eq!(response.status(), axum::http::StatusCode::OK);
+            assert!(!response.headers().contains_key("mcp-session-id"));
+            let result: Value = response.json().await.unwrap();
+            let payload = &result["result"]["structuredContent"];
+            assert_eq!(payload["ok"], true, "{result}");
+            payload["data"].clone()
+        }
+        let (first, second) = tokio::join!(
+            report(call(a.access_token.expose_secret())),
+            report(call(b.access_token.expose_secret()))
+        );
+        assert!(first.to_string().contains("only-a"));
+        assert!(!first.to_string().contains("only-b"));
+        assert!(second.to_string().contains("only-b"));
+        assert!(!second.to_string().contains("only-a"));
+        for denied in [
+            call(a.refresh_token.expose_secret()),
+            call("fixture-access-a"),
+            call(mismatched.access_token.expose_secret()),
+            call(a.access_token.expose_secret()).header(NATIVE_GOOGLE_HEADER, "fixture-access-b"),
+            call(a.access_token.expose_secret()).header("mcp-session-id", "fixture-session"),
+        ] {
+            assert_eq!(
+                denied.send().await.unwrap().status(),
+                axum::http::StatusCode::UNAUTHORIZED
+            );
+        }
+        store.revoke("fixture-client", a.access_token.expose_secret()).unwrap();
+        assert_eq!(
+            call(a.access_token.expose_secret()).send().await.unwrap().status(),
+            axum::http::StatusCode::UNAUTHORIZED
+        );
+        assert_eq!(calls.load(Ordering::SeqCst), 2);
+        assert!(report(call(b.access_token.expose_secret())).await.to_string().contains("only-b"));
+        task.abort();
+        provider_task.abort();
+    }
+
 }
