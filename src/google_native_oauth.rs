@@ -870,9 +870,22 @@ mod tests {
             native_grants_dispatch_fixture(true).await;
             return;
         }
-        let path = std::env::temp_dir().join(format!("ga4-oidc-ca-{}.pem", uuid::Uuid::new_v4()));
-        std::fs::write(&path, TLS_CA).unwrap();
-        let output = std::process::Command::new(std::env::current_exe().unwrap())
+        use std::{io::Write, os::unix::fs::OpenOptionsExt};
+
+        // This Linux-only fixture must not let TMPDIR or argv select either
+        // the file to overwrite or the executable to run. Create a new,
+        // private file atomically and run this same test binary via procfs.
+        let path = std::path::Path::new("/tmp")
+            .join(format!("ga4-oidc-ca-{}.pem", uuid::Uuid::new_v4()));
+        let mut ca = std::fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .mode(0o600)
+            .open(&path)
+            .expect("create isolated fixture CA");
+        ca.write_all(TLS_CA.as_bytes()).expect("write fixture CA");
+        drop(ca);
+        let output = std::process::Command::new("/proc/self/exe")
             .args([
                 "--exact",
                 "google_native_oauth::tests::signed_google_callback",
