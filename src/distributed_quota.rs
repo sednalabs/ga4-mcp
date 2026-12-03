@@ -108,6 +108,20 @@ impl PgQuota {
         .ok()
     }
 
+    // The caller must have consumed the current request-bound auth witness.
+    pub(crate) async fn admission_denial(&self, issuer: &str, subject: &str) -> Option<Response> {
+        let Some(key) = principal_key(issuer, subject) else {
+            return Some(StatusCode::UNAUTHORIZED.into_response());
+        };
+        match self.admit(&key).await {
+            Some(true) => None,
+            Some(false) => {
+                Some((StatusCode::TOO_MANY_REQUESTS, [(RETRY_AFTER, "60")]).into_response())
+            }
+            None => Some(StatusCode::SERVICE_UNAVAILABLE.into_response()),
+        }
+    }
+
     pub(crate) async fn ready(&self) -> Option<bool> {
         let _permit = self.inflight.try_acquire().ok()?;
         tokio::time::timeout(
@@ -169,6 +183,20 @@ impl PgQuota {
     }
 
     #[cfg(all(test, target_os = "linux"))]
+    pub(crate) async fn fixture_start_new_window(&self) {
+        let elapsed: i64 = self
+            .client
+            .query_one(
+                "SELECT floor(extract(epoch FROM clock_timestamp()))::bigint % 60",
+                &[],
+            )
+            .await
+            .unwrap()
+            .get(0);
+        tokio::time::sleep(Duration::from_secs((61 - elapsed) as u64)).await;
+    }
+
+    #[cfg(all(test, target_os = "linux"))]
     pub(crate) async fn fixture_disconnect(&self) {
         let _ = self
             .client
@@ -224,14 +252,10 @@ pub(crate) async fn enforce(State(state): State<QuotaGuard>, req: Request, next:
     {
         return StatusCode::UNAUTHORIZED.into_response();
     }
-    let Some(key) = principal_key(&surface.issuer, subject) else {
-        return StatusCode::UNAUTHORIZED.into_response();
-    };
-    match state.quota.admit(&key).await {
-        Some(true) => next.run(req).await,
-        Some(false) => (StatusCode::TOO_MANY_REQUESTS, [(RETRY_AFTER, "60")]).into_response(),
-        None => StatusCode::SERVICE_UNAVAILABLE.into_response(),
+    if let Some(denial) = state.quota.admission_denial(&surface.issuer, subject).await {
+        return denial;
     }
+    next.run(req).await
 }
 
 #[cfg(test)]
