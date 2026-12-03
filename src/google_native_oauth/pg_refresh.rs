@@ -121,10 +121,11 @@ impl PgRefreshStore {
     // toolkit TLS/identity boundary as quota is used by the isolated fixture.
     #[cfg(all(test, target_os = "linux"))]
     pub(super) async fn fixture(key: [u8; 32]) -> Arc<Self> {
-        use ring::aead::{AES_256_GCM, UnboundKey};
         use mcp_toolkit_postgres::{
-            PgConnectionConfig, PgIdentityExpectation, PgInsecureTlsPolicy, verify_postgres_identity,
+            PgConnectionConfig, PgIdentityExpectation, PgInsecureTlsPolicy,
+            verify_postgres_identity,
         };
+        use ring::aead::{AES_256_GCM, UnboundKey};
 
         assert_eq!(
             std::env::var("GA4_MCP_OAUTH_PG_FIXTURE").as_deref(),
@@ -298,12 +299,9 @@ impl PgRefreshGrant {
         if Instant::now() >= authority_deadline {
             return Err(NativeOAuthError::InvalidGrant);
         }
-        let config = OAuthRefreshConfig::new(
-            self.client.clone(),
-            previous.clone(),
-            provider_scopes(),
-        )
-        .map_err(unavailable)?;
+        let config =
+            OAuthRefreshConfig::new(self.client.clone(), previous.clone(), provider_scopes())
+                .map_err(unavailable)?;
         let tokens = refresh_access_token_with_timeout(&config, EXCHANGE_TIMEOUT)
             .await
             .map_err(unavailable)?;
@@ -316,8 +314,7 @@ impl PgRefreshGrant {
         let rotation_ttl = tokens
             .refresh_token_expires_in
             .map(|seconds| seconds.min(3600) as i64);
-        if rotation_ttl == Some(0)
-            || Instant::now() >= authority_deadline.min(started + access_ttl)
+        if rotation_ttl == Some(0) || Instant::now() >= authority_deadline.min(started + access_ttl)
         {
             return Err(NativeOAuthError::InvalidGrant);
         }
@@ -377,7 +374,10 @@ mod tests {
     async fn independent_custody_connections_fence_rotation_crash_and_revocation() {
         use axum::{Form, Json, Router, routing::post};
         use serde_json::json;
-        use std::{collections::HashMap, sync::atomic::{AtomicUsize, Ordering}};
+        use std::{
+            collections::HashMap,
+            sync::atomic::{AtomicUsize, Ordering},
+        };
 
         let calls = Arc::new(AtomicUsize::new(0));
         let observed = calls.clone();
@@ -387,7 +387,10 @@ mod tests {
                 let observed = observed.clone();
                 async move {
                     let n = observed.fetch_add(1, Ordering::SeqCst);
-                    assert_eq!(form["refresh_token"], if n == 0 { "fixture-old" } else { "fixture-new" });
+                    assert_eq!(
+                        form["refresh_token"],
+                        if n == 0 { "fixture-old" } else { "fixture-new" }
+                    );
                     Json(json!({
                         "access_token": "fixture-access", "refresh_token": "fixture-new",
                         "scope": provider_scopes().join(" "), "token_type": "Bearer",
@@ -417,7 +420,10 @@ mod tests {
             )
             .await
             .unwrap();
-        assert_eq!(grant.access_token().await.unwrap().expose_secret(), "fixture-access");
+        assert_eq!(
+            grant.access_token().await.unwrap().expose_secret(),
+            "fixture-access"
+        );
         let mut replacement = grant.clone();
         replacement.store = second;
         // Drop the original connection before exercising the persisted rotation.
@@ -439,15 +445,24 @@ mod tests {
         assert!(grant.revoke().await);
         assert!(
             replacement
-                .finish(lease.generation, &SecretString::new("fixture-new"), Some(90))
+                .finish(
+                    lease.generation,
+                    &SecretString::new("fixture-new"),
+                    Some(90)
+                )
                 .await
                 .is_err()
         );
         assert!(replacement.access_token().await.is_err());
         assert_eq!(calls.load(Ordering::SeqCst), 2);
         assert!(
-            grant.store.client.simple_query("SELECT * FROM ga4_mcp_oauth.refresh_grant")
-                .await.unwrap_err().code()
+            grant
+                .store
+                .client
+                .simple_query("SELECT * FROM ga4_mcp_oauth.refresh_grant")
+                .await
+                .unwrap_err()
+                .code()
                 == Some(&tokio_postgres::error::SqlState::INSUFFICIENT_PRIVILEGE)
         );
         task.abort();
