@@ -12,6 +12,7 @@ on:
       - 'spec/**'
       - scripts/qualify_packaged_quota.py
       - deploy/postgres/ga4-read-quota.sql
+      - deploy/postgres/ga4-scratchpad-shards.sql
       - .dockerignore
       - docs/container.md
       - .github/workflows/container-smoke.yml
@@ -28,6 +29,7 @@ on:
       - 'spec/**'
       - scripts/qualify_packaged_quota.py
       - deploy/postgres/ga4-read-quota.sql
+      - deploy/postgres/ga4-scratchpad-shards.sql
       - docs/container.md
       - .github/workflows/container-smoke.yml
   workflow_dispatch:
@@ -198,3 +200,25 @@ jobs:
 
       - name: Qualify packaged authenticated TLS and shared PostgreSQL quota
         run: python3 scripts/qualify_packaged_quota.py
+
+      - name: Qualify packaged hosted scratchpad candidate without enabling release image
+        run: |
+          set -eu
+          context="$(mktemp -d)"
+          trap 'rm -rf "$context"; docker image rm ga4-mcp:hosted-qualification >/dev/null 2>&1 || true' EXIT
+          git archive HEAD | tar -x -C "$context"
+          # The release source and image remain contained. Build a disposable
+          # counterfactual with precisely the one activation constant changed.
+          python3 - "$context/src/hosted_scratchpad.rs" <<'PY'
+          from pathlib import Path
+          import sys
+          path = Path(sys.argv[1])
+          source = path.read_text()
+          gate = "const HOSTED_DEPLOYMENT_QUALIFIED: bool = false;"
+          assert source.count(gate) == 1
+          path.write_text(source.replace(gate, gate.replace("false", "true")))
+          PY
+          docker build --progress=plain -t ga4-mcp:hosted-qualification "$context"
+          # The synthetic HTTPS provider needs port 443 on the isolated bridge.
+          # Never publish or export the counterfactual image.
+          sudo -n python3 scripts/qualify_packaged_quota.py --hosted

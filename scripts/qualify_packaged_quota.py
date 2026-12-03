@@ -6,6 +6,9 @@ fresh PostgreSQL cluster; it never uses ambient cloud credentials or a real
 database. No production trust or test-only provider seam is required.
 """
 import base64
+import hashlib
+import sys
+from urllib.parse import urlsplit
 from concurrent.futures import ThreadPoolExecutor
 import glob
 import http.client
@@ -44,7 +47,7 @@ def b64(raw):
     return base64.urlsafe_b64encode(raw).rstrip(b"=").decode()
 
 
-def main(root):
+def main(root, hosted=False):
     root = Path(root)
     root.chmod(0o755)
     containers = []
@@ -91,7 +94,9 @@ def main(root):
             f"basicConstraints=critical,CA:FALSE\n"
             f"keyUsage=critical,digitalSignature,keyEncipherment\n"
             f"extendedKeyUsage=serverAuth\n"
-            f"subjectAltName=DNS:{RESOURCE_HOST},DNS:{ISSUER_HOST},IP:{gateway}\n"
+            f"subjectAltName=DNS:{RESOURCE_HOST},DNS:{ISSUER_HOST},IP:{gateway}"
+            + (",DNS:openidconnect.googleapis.com,DNS:analyticsadmin.googleapis.com,"
+               "DNS:analyticsdata.googleapis.com" if hosted else "") + "\n"
         )
         run("openssl", "x509", "-req", "-in", str(csr), "-CA", str(ca),
             "-CAkey", str(ca_key), "-CAcreateserial", "-days", "1",
@@ -111,12 +116,35 @@ def main(root):
         jwks = {"keys": [{"kty": "RSA", "kid": "fixture", "alg": "RS256",
                           "use": "sig", "n": b64(bytes.fromhex(modulus)), "e": "AQAB"}]}
 
+        # These fixed synthetic credentials are meaningful only on the internal
+        # Docker bridge. No live Google token or network route is available.
+        identities = {"Bearer fixture-google-a": ("google-a", "only-a"),
+                      "Bearer fixture-google-a-rotated": ("google-a", "only-a"),
+                      "Bearer fixture-google-b": ("google-b", "only-b")}
+
         class Issuer(http.server.BaseHTTPRequestHandler):
             def log_message(self, *args):
                 pass
 
             def do_GET(self):
-                if self.path == "/jwks":
+                host = self.headers.get("Host", "").split(":", 1)[0]
+                if hosted and host in ("openidconnect.googleapis.com",
+                                        "analyticsadmin.googleapis.com"):
+                    identity = identities.get(self.headers.get("Authorization"))
+                    if identity is None:
+                        self.send_error(401)
+                        return
+                    if host == "openidconnect.googleapis.com" and self.path == "/v1/userinfo":
+                        payload = {"sub": identity[0]}
+                    elif (host == "analyticsadmin.googleapis.com"
+                          and urlsplit(self.path).path == "/v1beta/accountSummaries"
+                          and self.headers.get("x-goog-user-project") == "operator-fixture"):
+                        payload = {"accountSummaries": [
+                            {"propertySummaries": [{"property": "properties/42"}]}]}
+                    else:
+                        self.send_error(404)
+                        return
+                elif self.path == "/jwks":
                     payload = jwks
                 elif self.path in ("/.well-known/openid-configuration",
                                    "/.well-known/oauth-authorization-server"):
@@ -131,6 +159,41 @@ def main(root):
                 else:
                     self.send_error(404)
                     return
+                self.send_json(payload)
+
+            def do_POST(self):
+                identity = identities.get(self.headers.get("Authorization"))
+                if (not hosted or self.headers.get("Host", "").split(":", 1)[0]
+                        != "analyticsdata.googleapis.com" or identity is None
+                        or self.path != "/v1beta/properties/42:runReport"
+                        or self.headers.get("x-goog-user-project") != "operator-fixture"):
+                    self.send_error(403)
+                    return
+                try:
+                    size = int(self.headers.get("Content-Length", "0"))
+                    if not 0 < size <= 65536:
+                        raise ValueError("invalid body length")
+                    raw = self.rfile.read(size)
+                    if len(raw) != size:
+                        raise ValueError("incomplete body")
+                    body = json.loads(raw)
+                    if not isinstance(body, dict):
+                        raise ValueError("expected JSON object")
+                except (ValueError, OSError):
+                    self.send_error(400)
+                    return
+                if (body.get("dimensions") != [{"name": "country"}]
+                        or body.get("metrics") != [{"name": "activeUsers"}]):
+                    self.send_error(400)
+                    return
+                self.send_json({
+                    "dimensionHeaders": [{"name": "country"}],
+                    "metricHeaders": [{"name": "activeUsers", "type": "TYPE_INTEGER"}],
+                    "rows": [{"dimensionValues": [{"value": identity[1]}],
+                              "metricValues": [{"value": "1"}]}],
+                    "rowCount": 1})
+
+            def send_json(self, payload):
                 body = json.dumps(payload).encode()
                 self.send_response(200)
                 self.send_header("Content-Type", "application/json")
@@ -138,7 +201,9 @@ def main(root):
                 self.end_headers()
                 self.wfile.write(body)
 
-        issuer_server = http.server.ThreadingHTTPServer((gateway, 0), Issuer)
+        # Hosted mode uses fixed Google HTTPS origins; CI invokes this with sudo -n.
+        # Fail rather than silently moving to a different port if binding fails.
+        issuer_server = http.server.ThreadingHTTPServer((gateway, 443 if hosted else 0), Issuer)
         issuer = f"https://{ISSUER_HOST}:{issuer_server.server_port}"
         tls = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
         tls.load_cert_chain(cert, key)
@@ -187,8 +252,16 @@ def main(root):
         psql("GRANT EXECUTE ON FUNCTION pg_catalog.pg_control_system() TO fixture_runtime;",
              DATABASE)
         psql(Path("deploy/postgres/ga4-read-quota.sql").read_text(), DATABASE)
-        psql("INSERT INTO ga4_mcp_quota.policy (max_global,max_per_principal) VALUES (3,2);",
-             DATABASE)
+        if hosted:
+            psql("INSERT INTO ga4_mcp_quota.policy (max_global,max_per_principal) VALUES (100,30);",
+                 DATABASE)
+            psql(Path("deploy/postgres/ga4-scratchpad-shards.sql").read_text(), DATABASE)
+            psql("INSERT INTO ga4_mcp_quota.scratchpad_policy "
+                 "(shards,max_global,max_per_principal,ttl_seconds) VALUES (2,4,1,60);",
+                 DATABASE)
+        else:
+            psql("INSERT INTO ga4_mcp_quota.policy (max_global,max_per_principal) VALUES (3,2);",
+                 DATABASE)
         cluster = psql("SELECT system_identifier FROM pg_control_system();")
         assert cluster.isdecimal()
 
@@ -196,7 +269,7 @@ def main(root):
                f"dbname={DATABASE} sslmode=verify-full sslrootcert=/fixture/ca.pem")
         context = ssl.create_default_context(cafile=str(ca))
 
-        def request(ip, path, body=None, token=None):
+        def request(ip, path, body=None, token=None, google=None, expect_shard=None):
             conn = http.client.HTTPSConnection(RESOURCE_HOST, 9420, timeout=10,
                                                context=context)
             # Override DNS only in the test client; TLS still checks the
@@ -208,6 +281,8 @@ def main(root):
                        "Connection": "close"}
             if token:
                 headers["Authorization"] = "Bearer " + token
+            if google is not None:
+                headers["x-ga4-google-authorization"] = google
             if body:
                 headers.update({"Content-Type": "application/json",
                                 "MCP-Protocol-Version": "2026-07-28",
@@ -221,6 +296,8 @@ def main(root):
                 response = conn.getresponse()
                 raw = response.read()
                 assert response.getheader("Mcp-Session-Id") is None
+                if expect_shard is not None:
+                    assert response.getheader("x-ga4-scratchpad-shard") == str(expect_shard)
                 try:
                     payload = json.loads(raw)
                 except (ValueError, UnicodeError):
@@ -229,7 +306,7 @@ def main(root):
             finally:
                 conn.close()
 
-        def start(cluster_id=cluster, expect_failure=False):
+        def start(cluster_id=cluster, expect_failure=None, shard=None, image=IMAGE):
             variables = {
                 "GOOGLE_ANALYTICS_MCP_UPSTREAM_TOKEN_SOURCE": "request_header",
                 "GOOGLE_ANALYTICS_MCP_UPSTREAM_TOKEN_HEADER": "x-ga4-google-authorization",
@@ -253,6 +330,20 @@ def main(root):
                     "--add-host", f"{ISSUER_HOST}:{gateway}", "--read-only",
                     "--cap-drop=ALL", "--security-opt=no-new-privileges",
                     "--tmpfs", "/tmp:rw,nosuid,nodev,size=64m"]
+            if shard is not None:
+                assert hosted
+                variables.update({
+                    "GOOGLE_ANALYTICS_MCP_CAPABILITY_PROFILE": "scratchpad",
+                    "GOOGLE_ANALYTICS_MCP_QUOTA_PROJECT": "operator-fixture",
+                    "GOOGLE_ANALYTICS_MCP_SCRATCHPAD_MAX_SESSIONS": "2",
+                    "GOOGLE_ANALYTICS_MCP_SCRATCHPAD_SESSION_TTL_SECS": "60",
+                    "GA4_MCP_ENABLE_HOSTED_SCRATCHPAD": "1",
+                    "GA4_MCP_HOSTED_MAX_SESSIONS_PER_PRINCIPAL": "1",
+                    "GA4_MCP_SCRATCHPAD_SHARD": str(shard),
+                })
+                for host in ("openidconnect.googleapis.com", "analyticsadmin.googleapis.com",
+                             "analyticsdata.googleapis.com"):
+                    args += ["--add-host", f"{host}:{gateway}"]
             # Mount only necessary files, not the issuer or CA signing keys.
             for source, target in [(ca, "/fixture/ca.pem"), (cert, "/fixture/server.pem"),
                                    (key, "/fixture/server-key.pem"),
@@ -260,14 +351,14 @@ def main(root):
                 args += ["-v", f"{source}:{target}:ro"]
             for name in variables:
                 args += ["-e", name]
-            args += ["--entrypoint", "/usr/local/bin/ga4-mcp-http", IMAGE]
+            args += ["--entrypoint", "/usr/local/bin/ga4-mcp-http", image]
             cid = run(*args, env={**os.environ, **variables}).decode().strip()
             containers.append(cid)
             if expect_failure:
                 assert run("docker", "wait", cid).decode().strip() == "1"
                 logs = subprocess.run(["docker", "logs", cid], capture_output=True,
                                       check=True, timeout=10)
-                assert b"distributed quota target identity verification failed" in logs.stderr
+                assert expect_failure.encode() in logs.stderr
                 return cid, None
             ip = json.loads(run("docker", "inspect", cid))[0]["NetworkSettings"]["Networks"][
                 network]["IPAddress"]
@@ -286,7 +377,96 @@ def main(root):
             print(logs.stderr.decode(errors="replace")[-3000:])
             raise AssertionError("packaged TLS/quota replica did not become ready")
 
-        rejected, _ = start(cluster_id="1", expect_failure=True)
+        if hosted:
+            # First prove the unmodified release image still refuses activation.
+            denied, _ = start(shard=0, expect_failure="hosted scratchpad activation is blocked")
+            remove_container(denied)
+            candidate = "ga4-mcp:hosted-qualification"
+            a, ip_a = start(shard=0, image=candidate)
+            b, ip_b = start(shard=1, image=candidate)
+            duplicate, _ = start(shard=0, image=candidate,
+                                 expect_failure="scratchpad shard policy or exclusive ownership denied")
+            remove_container(duplicate)
+            assert ip_a != ip_b
+            # Determine routes from the documented verified identity hash, not
+            # a caller-provided shard or upstream access-token value.
+            def target(subject):
+                data = json.dumps(["ga4-read-quota-v1", issuer, subject],
+                                  separators=(",", ":")).encode()
+                return int.from_bytes(hashlib.sha256(data).digest()[:4], "big") % 2
+
+            subjects = [f"fixture-principal-{i}" for i in range(100)]
+            subject_a = next(x for x in subjects if target(x) == 0)
+            subject_b = next(x for x in subjects if target(x) == 1)
+            token_a, token_b = signed(subject_a), signed(subject_b)
+            meta = {"io.modelcontextprotocol/protocolVersion": "2026-07-28",
+                    "io.modelcontextprotocol/clientInfo": {"name": "hosted-fixture", "version": "1"},
+                    "io.modelcontextprotocol/clientCapabilities": {}}
+
+            def call_body(name, args):
+                return {"jsonrpc": "2.0", "id": 1, "method": "tools/call",
+                        "params": {"_meta": meta, "name": name, "arguments": args}}
+
+            def tool(ip, token, google, name, args):
+                status, payload = request(ip, "/mcp", call_body(name, args), token, google)
+                assert status == 200, f"{name}: HTTP {status}"
+                assert "error" not in payload, name
+                value = payload["result"]["structuredContent"]
+                assert isinstance(value["ok"], bool), name
+                return value
+
+            google_a, google_b = "fixture-google-a", "fixture-google-b"
+            listing = call_body("scratchpad_list_sessions", {})
+            assert request(ip_b, "/mcp", listing, token_a, google_a, expect_shard=0)[0] == 409
+            assert request(ip_a, "/mcp", listing, token_b, google_b, expect_shard=1)[0] == 409
+            assert request(ip_a, "/mcp", listing, token_a)[0] in (401, 403)
+            assert request(ip_a, "/mcp", listing, None, google_a)[0] in (401, 403)
+            session = {"session_id": "same"}
+            with ThreadPoolExecutor(max_workers=2) as pool:
+                opened = [pool.submit(tool, ip, token, google, "scratchpad_open_session", session)
+                          for ip, token, google in [(ip_a, token_a, google_a),
+                                                    (ip_b, token_b, google_b)]]
+                assert all(f.result()["ok"] for f in opened)
+            report = {"session_id": "same", "table_name": "private_data", "property_id": "42",
+                      "date_ranges": [{"start_date": "2026-01-01", "end_date": "2026-01-01"}],
+                      "dimensions": ["country"], "metrics": ["activeUsers"], "limit": 1}
+            query = {"session_id": "same", "sql": "SELECT country FROM private_data"}
+            for ip, token, google, marker, other in [
+                    (ip_a, token_a, google_a, "only-a", "only-b"),
+                    (ip_b, token_b, google_b, "only-b", "only-a")]:
+                assert tool(ip, token, google, "scratchpad_ingest_report", report)["ok"]
+                result = tool(ip, token, google, "scratchpad_query", query)
+                assert result["ok"] and marker in json.dumps(result["data"])
+                assert other not in json.dumps(result["data"])
+            for rotated in ("fixture-google-a-rotated", google_b):
+                value = tool(ip_a, token_a, rotated, "scratchpad_list_sessions", {})
+                assert value["ok"] and value["data"]["returned"] == 0
+                assert not tool(ip_a, token_a, rotated, "scratchpad_open_session",
+                                {"session_id": "extra"})["ok"]
+            assert not tool(ip_a, token_a, google_a, "scratchpad_set_runtime_limits",
+                            {"max_sessions": 99})["ok"]
+            assert not tool(ip_a, token_a, google_a, "scratchpad_ingest_report",
+                            {**report, "property_id": "99"})["ok"]
+            remove_container(a)
+            c, ip_c = start(shard=0, image=candidate)
+            value = tool(ip_c, token_a, google_a, "scratchpad_list_sessions", {})
+            assert value["ok"] and value["data"]["returned"] == 0
+            assert tool(ip_b, token_b, google_b, "scratchpad_query", query)["ok"]
+            assert tool(ip_c, token_a, google_a, "scratchpad_open_session", session)["ok"]
+            # Idle expiry is exercised without touching the session during the
+            # full TTL plus one sweep interval.
+            time.sleep(91)
+            value = tool(ip_c, token_a, google_a, "scratchpad_list_sessions", {})
+            assert value["ok"] and value["data"]["returned"] == 0
+            pg_ctl("-w", "-m", "fast", "stop")
+            pg_started = False
+            assert request(ip_b, "/health")[0] == 503
+            assert request(ip_c, "/mcp", listing, token_a, google_a)[0] == 503
+            print("Qualified packaged hosted candidate: containment, exclusive shards, "
+                  "routing, isolated data, rotation, limits, replacement, expiry and outage")
+            return
+
+        rejected, _ = start(cluster_id="1", expect_failure="distributed quota target identity verification failed")
         remove_container(rejected)
         a, ip_a = start()
         b, ip_b = start()
@@ -354,5 +534,7 @@ def main(root):
 
 
 if __name__ == "__main__":
+    if sys.argv[1:] not in ([], ["--hosted"]):
+        sys.exit("Usage: qualify_packaged_quota.py [--hosted] (hosted requires port 443)")
     with tempfile.TemporaryDirectory(prefix="ga4-packaged-fixture-") as directory:
-        main(directory)
+        main(directory, hosted=sys.argv[1:] == ["--hosted"])
