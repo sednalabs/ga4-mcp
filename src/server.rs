@@ -190,6 +190,36 @@ impl ServerHandler for AnalyticsMcp {
                 ],
             );
 
+            // Hold an activity guard across the complete hosted tool future.
+            // Idle expiry may run only between such calls, never during one.
+            let _scratchpad_activity = if tool_name.starts_with("scratchpad_") {
+                if let Some(shard) = self
+                    .hosted_scratchpad
+                    .as_ref()
+                    .and_then(|verifier| verifier.shard.as_ref())
+                {
+                    match tokio::time::timeout(
+                        std::time::Duration::from_secs(3),
+                        shard.activity.clone().read_owned(),
+                    )
+                    .await
+                    {
+                        Ok(guard) => Some(guard),
+                        Err(_) => {
+                            return Ok(contract::error(
+                                AnalyticsError::policy_denied("scratchpad_cleanup_busy", tool_name),
+                                0,
+                            )
+                            .into());
+                        }
+                    }
+                } else {
+                    None
+                }
+            } else {
+                None
+            };
+
             // A hosted scratchpad tool never receives the root manager. Resolve
             // both verified identities and the current provider authority before
             // constructing the request-specific handler.
@@ -217,6 +247,19 @@ impl ServerHandler for AnalyticsMcp {
                 scoped.tool_router.call(tool_context),
             )
             .await;
+
+            // Recheck connection-bound ownership after the tool executes.
+            // A disconnected old replica must not return a scratchpad result.
+            if let Some(verifier) = &self.hosted_scratchpad
+                && tool_name.starts_with("scratchpad_")
+                && !verifier.shard_ready().await
+            {
+                return Ok(contract::error(
+                    AnalyticsError::policy_denied("scratchpad_shard_unavailable", tool_name),
+                    0,
+                )
+                .into());
+            }
 
             match &result {
                 Ok(response) => {
