@@ -573,18 +573,27 @@ mod tests {
             )
             .unwrap();
         drop(scope.open_connection("idle").unwrap());
-        let path = std::fs::read_dir(&root.config().root_dir)
-            .unwrap()
-            .next()
-            .unwrap()
-            .unwrap()
-            .path();
+        // The fixture owns an isolated root. Inspect its directory inventory
+        // rather than following an entry-derived path.
+        let storage_entries = || {
+            std::fs::read_dir(&root.config().root_dir)
+                .unwrap()
+                .collect::<Result<Vec<_>, _>>()
+                .unwrap()
+                .len()
+        };
+        let initial_entries = storage_entries();
+        assert!(initial_entries > 0, "fixture must create physical storage");
         start_idle_cleanup(&root, &activity);
         tokio::time::sleep(Duration::from_millis(250)).await;
-        assert!(path.exists(), "active tool storage must not be swept");
+        assert_eq!(
+            storage_entries(),
+            initial_entries,
+            "active tool storage must not be swept"
+        );
         drop(guard);
         tokio::time::timeout(Duration::from_secs(5), async {
-            while path.exists() {
+            while storage_entries() != 0 {
                 tokio::time::sleep(Duration::from_millis(20)).await;
             }
         })
