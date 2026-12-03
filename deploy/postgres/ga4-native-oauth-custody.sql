@@ -130,6 +130,87 @@ BEGIN
 END;
 $$;
 
+
+-- One operator-provisioned native authorization snapshot. Missing state is an
+-- outage, not permission to recreate authority. All operations lock the same
+-- custody policy before the snapshot, including provider refresh/revoke.
+CREATE TABLE ga4_mcp_oauth.native_state (
+    singleton boolean PRIMARY KEY DEFAULT true CHECK (singleton),
+    revision bigint NOT NULL DEFAULT 0 CHECK (revision >= 0),
+    last_observed_ms bigint NOT NULL DEFAULT 0 CHECK (last_observed_ms >= 0),
+    sealed bytea CHECK (octet_length(sealed) BETWEEN 29 AND 67108892),
+    CHECK ((revision = 0) = (sealed IS NULL))
+);
+
+CREATE FUNCTION ga4_mcp_oauth.sample_native_clock() RETURNS bigint
+LANGUAGE plpgsql SECURITY DEFINER SET search_path = pg_catalog AS $
+DECLARE
+    previous bigint;
+    observed bigint;
+BEGIN
+    PERFORM ga4_mcp_oauth.sample_clock();
+    SELECT last_observed_ms INTO previous FROM ga4_mcp_oauth.native_state
+        WHERE singleton FOR UPDATE;
+    IF NOT FOUND THEN
+        RAISE EXCEPTION 'Native OAuth state unavailable';
+    END IF;
+    observed := floor(extract(epoch FROM clock_timestamp()) * 1000)::bigint;
+    IF observed < previous THEN
+        RAISE EXCEPTION 'Native OAuth clock unavailable';
+    END IF;
+    UPDATE ga4_mcp_oauth.native_state SET last_observed_ms = observed WHERE singleton;
+    RETURN observed;
+END;
+$;
+
+CREATE FUNCTION ga4_mcp_oauth.load_native_state()
+RETURNS TABLE (state_revision bigint, observed_ms bigint, state_sealed bytea)
+LANGUAGE plpgsql SECURITY DEFINER SET search_path = pg_catalog AS $
+DECLARE
+    observed bigint;
+BEGIN
+    observed := ga4_mcp_oauth.sample_native_clock();
+    RETURN QUERY SELECT revision, observed, sealed
+        FROM ga4_mcp_oauth.native_state WHERE singleton;
+END;
+$;
+
+-- CAS and provider-row retirement are one transaction. If the snapshot
+-- revision changed, no retired reference is touched. Never return false for
+-- a malformed request or ambiguous write.
+CREATE FUNCTION ga4_mcp_oauth.commit_native_state(
+    p_revision bigint, p_sealed bytea, p_ids text[], p_bindings bytea[]
+) RETURNS boolean LANGUAGE plpgsql SECURITY DEFINER SET search_path = pg_catalog AS $
+DECLARE
+    current_revision bigint;
+BEGIN
+    PERFORM ga4_mcp_oauth.sample_native_clock();
+    IF p_revision IS NULL OR p_revision < 0 OR p_revision >= 9223372036854775807
+        OR p_sealed IS NULL OR octet_length(p_sealed) NOT BETWEEN 29 AND 67108892
+        OR p_ids IS NULL OR p_bindings IS NULL
+        OR cardinality(p_ids) <> cardinality(p_bindings)
+        OR cardinality(p_ids) > 8192
+        OR EXISTS (
+            SELECT 1 FROM unnest(p_ids, p_bindings) AS r(id, binding)
+            WHERE r.id IS NULL OR length(r.id) <> 36
+                OR r.binding IS NULL OR octet_length(r.binding) <> 32
+        )
+    THEN
+        RAISE EXCEPTION 'Invalid native OAuth state update';
+    END IF;
+    SELECT revision INTO current_revision FROM ga4_mcp_oauth.native_state WHERE singleton;
+    IF current_revision <> p_revision THEN
+        RETURN false;
+    END IF;
+    UPDATE ga4_mcp_oauth.native_state
+        SET revision = revision + 1, sealed = p_sealed WHERE singleton;
+    DELETE FROM ga4_mcp_oauth.refresh_grant AS g
+        USING unnest(p_ids, p_bindings) AS r(id, binding)
+        WHERE g.id = r.id AND g.binding = r.binding;
+    RETURN true;
+END;
+$;
+
 REVOKE ALL ON ALL TABLES IN SCHEMA ga4_mcp_oauth FROM PUBLIC, ga4_mcp_oauth_runtime;
 REVOKE ALL ON ALL FUNCTIONS IN SCHEMA ga4_mcp_oauth FROM PUBLIC;
 GRANT USAGE ON SCHEMA ga4_mcp_oauth TO ga4_mcp_oauth_runtime;
@@ -137,6 +218,8 @@ GRANT EXECUTE ON FUNCTION ga4_mcp_oauth.sample_clock(),
     ga4_mcp_oauth.create_grant(text, bytea, bytea, bigint, bigint),
     ga4_mcp_oauth.claim_refresh(text, bytea),
     ga4_mcp_oauth.finish_refresh(text, bytea, bigint, bytea, bigint),
-    ga4_mcp_oauth.revoke_grant(text, bytea) TO ga4_mcp_oauth_runtime;
+    ga4_mcp_oauth.revoke_grant(text, bytea),
+    ga4_mcp_oauth.load_native_state(),
+    ga4_mcp_oauth.commit_native_state(bigint, bytea, text[], bytea[]) TO ga4_mcp_oauth_runtime;
 COMMIT;
--- Owner must insert the singleton policy. An absent policy denies custody.
+-- Owner must insert singleton policy and native_state rows. Missing rows deny custody.

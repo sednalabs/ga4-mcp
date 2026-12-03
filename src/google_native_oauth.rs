@@ -13,7 +13,7 @@ use std::{
 
 use mcp_toolkit_auth::VerifiedOidcExchange;
 use mcp_toolkit_auth::native_oauth::{
-    NativeOAuthError,
+    NativeOAuthBackend, NativeOAuthError,
     endpoints::browser::{ApprovedOidcLogin, NativeOidcBrowserLogin},
 };
 use mcp_toolkit_auth::upstream_oauth::{
@@ -285,16 +285,34 @@ fn build_native_browser_read_only_router_with_login(
     axum::Router,
     Arc<mcp_toolkit_auth::native_oauth::NativeOAuthStore<GoogleNativeCredentials>>,
 )> {
+    let store = Arc::new(mcp_toolkit_auth::native_oauth::NativeOAuthStore::new(config)?);
+    let router = build_native_browser_read_only_router_with_backend(
+        server, settings, store.clone(), login, jwks_uri,
+    )?;
+    Ok((router, store))
+}
+
+// Contained shared backend assembly. The same authority serves every route;
+// production startup remains gated. Browser PKCE and consent still require
+// affinity until their separate durable stores are implemented.
+fn build_native_browser_read_only_router_with_backend(
+    server: crate::server::AnalyticsMcp,
+    settings: &crate::http_config::HttpSettings,
+    store: Arc<dyn NativeOAuthBackend<GoogleNativeCredentials>>,
+    login: GoogleNativeLogin,
+    jwks_uri: &str,
+) -> anyhow::Result<axum::Router> {
     use mcp_toolkit_auth::{
         AuthConfig, AuthMode, Authenticator,
-        native_oauth::{
-            NativeOAuthStore,
-            endpoints::{browser::oidc_browser_consent_router, discovery_router, token_router},
+        native_oauth::endpoints::{
+            browser::oidc_browser_consent_router_with_backend,
+            discovery_router_with_backend, token_router_with_backend,
         },
         surface::{AuthSurfaceConfig, AuthSurfaceLayer, IssuerEntry},
         upstream_oauth::pending_store::{PendingOAuthLimits, PendingOAuthStore},
     };
 
+    let config = store.config();
     let issuer = config.issuer.clone();
     let resource = config.resource.clone();
     let origin = reqwest::Url::parse(&issuer)?;
@@ -347,8 +365,7 @@ fn build_native_browser_read_only_router_with_login(
         max_lifetime: config.limits.pending_ttl.min(Duration::from_secs(300)),
         max_authorization_url_bytes: 16_384,
     })?);
-    let store = Arc::new(NativeOAuthStore::new(config)?);
-    let browser = oidc_browser_consent_router(
+    let browser = oidc_browser_consent_router_with_backend(
         store.clone(),
         pending,
         login.clone(),
@@ -358,8 +375,8 @@ fn build_native_browser_read_only_router_with_login(
         jwks_uri,
     )?;
     let routes = browser
-        .merge(token_router(store.clone()))
-        .merge(discovery_router(&store)?);
+        .merge(token_router_with_backend(store.clone()))
+        .merge(discovery_router_with_backend(store.as_ref())?);
 
     // The same store issues and verifies opaque MCP credentials; do not
     // permit external introspection, JWT or ADC fallback in native mode.
@@ -410,7 +427,7 @@ fn build_native_browser_read_only_router_with_login(
         store.clone(),
         Some(routes),
     )?;
-    Ok((router, store))
+    Ok(router)
 }
 
 pub(crate) const NATIVE_GOOGLE_HEADER: &str = "x-ga4-native-google-token";
@@ -420,8 +437,7 @@ pub(crate) const NATIVE_GOOGLE_HEADER: &str = "x-ga4-native-google-token";
 #[derive(Clone)]
 pub(crate) struct NativeGrantDispatch {
     pub(crate) authenticator: Arc<mcp_toolkit_auth::Authenticator>,
-    pub(crate) store:
-        Arc<mcp_toolkit_auth::native_oauth::NativeOAuthStore<GoogleNativeCredentials>>,
+    pub(crate) store: Arc<dyn NativeOAuthBackend<GoogleNativeCredentials>>,
 }
 
 pub(crate) async fn dispatch_native_google_grant(
@@ -467,7 +483,7 @@ pub(crate) async fn dispatch_native_google_grant(
     {
         return deny();
     }
-    let Ok(grant) = state.store.verified_grant(token) else {
+    let Ok(grant) = state.store.verified_grant(token).await else {
         return deny();
     };
     if auth.subject.as_deref() != Some(grant.subject.as_str())
@@ -483,10 +499,19 @@ pub(crate) async fn dispatch_native_google_grant(
     };
     // A revocation or local access rotation during the upstream exchange
     // must not leave the captured credential usable for a new dispatch.
-    let Ok(current) = state.store.verified_grant(token) else {
+    let Ok(current) = state.store.verified_grant(token).await else {
         return deny();
     };
-    if !Arc::ptr_eq(&current.credentials, &grant.credentials)
+    let same_custody = match (&current.credentials.provider, &grant.credentials.provider) {
+        (ProviderCustody::Durable(current), ProviderCustody::Durable(previous)) => {
+            current.same_grant(previous)
+        }
+        (ProviderCustody::Local(_), ProviderCustody::Local(_)) => {
+            Arc::ptr_eq(&current.credentials, &grant.credentials)
+        }
+        _ => false,
+    };
+    if !same_custody
         || current.subject != grant.subject
         || current.client_id != grant.client_id
         || current.resource != grant.resource
