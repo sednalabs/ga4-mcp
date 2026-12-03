@@ -1211,6 +1211,7 @@ dependencies = [
  "mcp-toolkit-scratchpad",
  "mcp-toolkit-testing",
  "reqwest",
+ "ring",
  "rmcp",
  "rustls",
  "schemars 1.2.3",
