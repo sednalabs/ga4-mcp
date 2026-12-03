@@ -51,8 +51,8 @@ BEGIN
     IF coalesce(principal_used, 0) >= policy_row.max_per_principal THEN
         RETURN false;
     END IF;
-    INSERT INTO ga4_mcp_quota.principal_usage (principal, used) VALUES (p_principal, 1)
-        ON CONFLICT (principal) DO UPDATE SET used = principal_usage.used + 1;
+    INSERT INTO ga4_mcp_quota.principal_usage AS usage_row (principal, used) VALUES (p_principal, 1)
+        ON CONFLICT (principal) DO UPDATE SET used = usage_row.used + 1;
     UPDATE ga4_mcp_quota.policy SET used = used + 1 WHERE singleton;
     RETURN true;
 END;

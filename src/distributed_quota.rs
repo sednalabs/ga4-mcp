@@ -12,7 +12,9 @@ use axum::extract::{Request, State};
 use axum::http::{Method, StatusCode, header::RETRY_AFTER};
 use axum::middleware::Next;
 use axum::response::{IntoResponse, Response};
-use mcp_toolkit_auth::{Authenticator, surface::consume_verified_auth_surface_request_from_request};
+use mcp_toolkit_auth::{
+    Authenticator, surface::consume_verified_auth_surface_request_from_request,
+};
 use mcp_toolkit_postgres::{
     PgConnectionConfig, PgIdentityExpectation, PgInsecureTlsPolicy, verify_postgres_identity,
 };
@@ -64,6 +66,8 @@ impl PgQuota {
         let expected = PgIdentityExpectation::new("ga4", "read-only-quota", cluster, database)
             .map_err(|_| anyhow!("invalid distributed quota target identity"))?;
         let client = tokio::time::timeout(Duration::from_secs(8), async {
+            // The toolkit already spawns the I/O driver; dropping its join
+            // handle detaches it. Client errors and timeouts fail closed.
             let (client, _driver) = config
                 .connect_with_policy(policy)
                 .await
@@ -119,7 +123,10 @@ impl PgQuota {
 
     #[cfg(all(test, target_os = "linux"))]
     pub(crate) async fn fixture() -> Arc<Self> {
-        assert_eq!(std::env::var("GA4_MCP_QUOTA_PG_FIXTURE").as_deref(), Ok("1"));
+        assert_eq!(
+            std::env::var("GA4_MCP_QUOTA_PG_FIXTURE").as_deref(),
+            Ok("1")
+        );
         // Fixed Unix socket and fixture database. No production DSN is accepted.
         let cluster = std::env::var("GA4_MCP_QUOTA_FIXTURE_CLUSTER_ID").unwrap();
         Self::connect(
@@ -165,7 +172,10 @@ impl PgQuota {
     pub(crate) async fn fixture_disconnect(&self) {
         let _ = self
             .client
-            .query_one("SELECT pg_catalog.pg_terminate_backend(pg_backend_pid())", &[])
+            .query_one(
+                "SELECT pg_catalog.pg_terminate_backend(pg_backend_pid())",
+                &[],
+            )
             .await;
     }
 }

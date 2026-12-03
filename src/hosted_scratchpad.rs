@@ -917,43 +917,44 @@ mod tests {
             max_sessions_per_principal: 1,
             dispatch_fixture: true,
         }));
-        let build_app_with_quota = |server: AnalyticsMcp, quota: Option<Arc<crate::distributed_quota::PgQuota>>| {
-            let (authenticator, auth_layer, auth_config) = build_auth();
-            let http_settings = HttpSettings {
-                bind_addr: "127.0.0.1:0".parse().unwrap(),
-                allow_non_loopback: false,
-                allow_local_single_user_scratchpad_http: false,
-                allowed_hosts: HashSet::from(["127.0.0.1".to_owned()]),
-                allowed_cidrs: vec!["127.0.0.1/32".parse().unwrap()],
-                tls_cert_path: None,
-                tls_key_path: None,
-                auth: crate::http_config::HttpAuthSettings {
-                    enabled: true,
-                    realm: "fixture".to_owned(),
-                    resource_url: Some(RESOURCE.to_owned()),
-                    issuer: Some(ISSUER.to_owned()),
-                    required_scopes: vec!["analytics:read".to_owned()],
-                    scopes_supported: vec!["analytics:read".to_owned()],
-                    allowed_client_ids: Vec::new(),
-                    auth_config,
-                },
-                stateless_http: true,
+        let build_app_with_quota =
+            |server: AnalyticsMcp, quota: Option<Arc<crate::distributed_quota::PgQuota>>| {
+                let (authenticator, auth_layer, auth_config) = build_auth();
+                let http_settings = HttpSettings {
+                    bind_addr: "127.0.0.1:0".parse().unwrap(),
+                    allow_non_loopback: false,
+                    allow_local_single_user_scratchpad_http: false,
+                    allowed_hosts: HashSet::from(["127.0.0.1".to_owned()]),
+                    allowed_cidrs: vec!["127.0.0.1/32".parse().unwrap()],
+                    tls_cert_path: None,
+                    tls_key_path: None,
+                    auth: crate::http_config::HttpAuthSettings {
+                        enabled: true,
+                        realm: "fixture".to_owned(),
+                        resource_url: Some(RESOURCE.to_owned()),
+                        issuer: Some(ISSUER.to_owned()),
+                        required_scopes: vec!["analytics:read".to_owned()],
+                        scopes_supported: vec!["analytics:read".to_owned()],
+                        allowed_client_ids: Vec::new(),
+                        auth_config,
+                    },
+                    stateless_http: true,
+                };
+                match quota {
+                    Some(quota) => crate::http_runtime::build_http_router_with_quota(
+                        server,
+                        &http_settings,
+                        Some((auth_layer, authenticator)),
+                        quota,
+                    ),
+                    None => crate::http_runtime::build_http_router(
+                        server,
+                        &http_settings,
+                        Some((auth_layer, authenticator)),
+                    ),
+                }
+                .unwrap()
             };
-            match quota {
-                Some(quota) => crate::http_runtime::build_http_router_with_quota(
-                    server,
-                    &http_settings,
-                    Some((auth_layer, authenticator)),
-                    quota,
-                ),
-                None => crate::http_runtime::build_http_router(
-                    server,
-                    &http_settings,
-                    Some((auth_layer, authenticator)),
-                ),
-            }
-            .unwrap()
-        };
         let build_app = |server| build_app_with_quota(server, None);
         let (endpoint, task) = serve_tls(build_app(server.clone())).await;
         let http = Client::builder()

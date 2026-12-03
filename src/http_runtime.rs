@@ -170,7 +170,9 @@ pub(crate) fn build_http_router_with_quota(
         || server.upstream_token_header() != server.client.upstream_token_header()
         || auth_layer.is_none()
     {
-        return Err(anyhow!("distributed quota requires strict authenticated stateless read-only HTTP"));
+        return Err(anyhow!(
+            "distributed quota requires strict authenticated stateless read-only HTTP"
+        ));
     }
     build_http_router_inner(server, settings, auth_layer, None, None, Some(quota))
 }

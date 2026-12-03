@@ -19,9 +19,9 @@
 pub mod auth_ux;
 mod bigquery;
 mod change_history;
-mod distributed_quota;
 pub mod config;
 pub mod contract;
+mod distributed_quota;
 pub mod error;
 pub mod ga_client;
 pub mod google_native_oauth;
