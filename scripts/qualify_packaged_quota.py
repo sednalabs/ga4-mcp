@@ -169,11 +169,19 @@ def main(root, hosted=False):
                         or self.headers.get("x-goog-user-project") != "operator-fixture"):
                     self.send_error(403)
                     return
-                size = int(self.headers.get("Content-Length", "0"))
-                if not 0 < size <= 65536:
+                try:
+                    size = int(self.headers.get("Content-Length", "0"))
+                    if not 0 < size <= 65536:
+                        raise ValueError("invalid body length")
+                    raw = self.rfile.read(size)
+                    if len(raw) != size:
+                        raise ValueError("incomplete body")
+                    body = json.loads(raw)
+                    if not isinstance(body, dict):
+                        raise ValueError("expected JSON object")
+                except (ValueError, OSError):
                     self.send_error(400)
                     return
-                body = json.loads(self.rfile.read(size))
                 if (body.get("dimensions") != [{"name": "country"}]
                         or body.get("metrics") != [{"name": "activeUsers"}]):
                     self.send_error(400)
@@ -193,6 +201,8 @@ def main(root, hosted=False):
                 self.end_headers()
                 self.wfile.write(body)
 
+        # Hosted mode uses fixed Google HTTPS origins; CI invokes this with sudo -n.
+        # Fail rather than silently moving to a different port if binding fails.
         issuer_server = http.server.ThreadingHTTPServer((gateway, 443 if hosted else 0), Issuer)
         issuer = f"https://{ISSUER_HOST}:{issuer_server.server_port}"
         tls = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
@@ -524,6 +534,7 @@ def main(root, hosted=False):
 
 
 if __name__ == "__main__":
+    if sys.argv[1:] not in ([], ["--hosted"]):
+        sys.exit("Usage: qualify_packaged_quota.py [--hosted] (hosted requires port 443)")
     with tempfile.TemporaryDirectory(prefix="ga4-packaged-fixture-") as directory:
-        assert sys.argv[1:] in ([], ["--hosted"])
         main(directory, hosted=sys.argv[1:] == ["--hosted"])
