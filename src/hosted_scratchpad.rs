@@ -106,6 +106,7 @@ pub(crate) struct HostedAuthGuard {
     authenticator: Arc<Authenticator>,
     google_header: String,
     quota: Option<Arc<crate::distributed_quota::PgQuota>>,
+    shard: Option<Arc<crate::distributed_quota::ScratchpadShard>>,
 }
 
 impl HostedAuthGuard {
@@ -113,11 +114,13 @@ impl HostedAuthGuard {
         authenticator: Arc<Authenticator>,
         google_header: String,
         quota: Option<Arc<crate::distributed_quota::PgQuota>>,
+        shard: Option<Arc<crate::distributed_quota::ScratchpadShard>>,
     ) -> Self {
         Self {
             authenticator,
             google_header,
             quota,
+            shard,
         }
     }
 }
@@ -171,6 +174,12 @@ pub(crate) async fn verify_hosted_mcp_request(
     let Ok(principal) = serde_json::to_string(&(surface.issuer.as_str(), subject)) else {
         return StatusCode::UNAUTHORIZED.into_response();
     };
+    // Resolve routing before spending the shared request allowance.
+    if let Some(shard) = &state.shard
+        && let Some(denial) = shard.routing_denial(&surface.issuer, subject).await
+    {
+        return denial;
+    }
     // Consume the single-use authentication witness only once. Both quota
     // admission and session identity derive from that same verified principal.
     if let Some(quota) = &state.quota
@@ -191,6 +200,7 @@ pub(crate) struct HostedScratchpadVerifier {
     client: Client,
     quota_project: reqwest::header::HeaderValue,
     max_sessions_per_principal: usize,
+    pub(crate) shard: Option<Arc<crate::distributed_quota::ScratchpadShard>>,
     #[cfg(test)]
     dispatch_fixture: bool,
 }
@@ -276,9 +286,40 @@ impl HostedScratchpadVerifier {
             client,
             quota_project,
             max_sessions_per_principal: limit,
+            shard: None,
             #[cfg(test)]
             dispatch_fixture: false,
         }))
+    }
+
+    pub(crate) async fn claim_shard(
+        &mut self,
+        quota: Arc<crate::distributed_quota::PgQuota>,
+        root: &ScratchpadSessionManager,
+        index: i32,
+    ) -> Result<()> {
+        if self.shard.is_some() {
+            return Err(anyhow!("scratchpad shard is already configured"));
+        }
+        self.shard = Some(
+            crate::distributed_quota::ScratchpadShard::claim(
+                quota,
+                index,
+                root.config().max_sessions,
+                self.max_sessions_per_principal,
+                root.config().session_ttl,
+            )
+            .await?,
+        );
+        Ok(())
+    }
+
+    pub(crate) async fn shard_ready(&self) -> bool {
+        match &self.shard {
+            Some(shard) => shard.ready().await,
+            // The non-Postgres router is an offline test seam only.
+            None => cfg!(test),
+        }
     }
 
     pub(crate) async fn manager_for_request(
@@ -320,6 +361,9 @@ impl HostedScratchpadVerifier {
             if !properties.contains(&property.to_resource_name()?) {
                 return Err(denied());
             }
+        }
+        if !self.shard_ready().await {
+            return Err(denied());
         }
         let scope = bound_scope(principal, &subject, &token, &properties)?;
         root.for_scope(scope, self.max_sessions_per_principal)
@@ -578,6 +622,7 @@ mod tests {
                 .unwrap(),
             quota_project: reqwest::header::HeaderValue::from_static("operator-fixture"),
             max_sessions_per_principal: 4,
+            shard: None,
             dispatch_fixture: false,
         };
         let (subject, props) = verifier
@@ -928,6 +973,7 @@ mod tests {
                 .unwrap(),
             quota_project: reqwest::header::HeaderValue::from_static("operator-fixture"),
             max_sessions_per_principal: 1,
+            shard: None,
             dispatch_fixture: true,
         }));
         let build_app_with_quota =
@@ -1755,7 +1801,7 @@ mod tests {
 
             // Scratchpad admission must share the same budget as reporting;
             // the independent roots must not expose another replica's state.
-            let make_hosted_replica = |quota: Arc<PgQuota>| {
+            let make_hosted_replica = |quota: Arc<PgQuota>, index: i32| {
                 let mut server = hosted_template.clone();
                 let build_app_with_quota = &build_app_with_quota;
                 async move {
@@ -1767,11 +1813,28 @@ mod tests {
                         )
                         .unwrap(),
                     );
+                    let template = server.hosted_scratchpad.as_ref().unwrap();
+                    let mut verifier = HostedScratchpadVerifier {
+                        client: template.client.clone(),
+                        quota_project: template.quota_project.clone(),
+                        max_sessions_per_principal: template.max_sessions_per_principal,
+                        shard: None,
+                        dispatch_fixture: true,
+                    };
+                    verifier.claim_shard(quota.clone(), server.scratchpad_sessions.as_ref(), index)
+                        .await
+                        .unwrap();
+                    server.hosted_scratchpad = Some(Arc::new(verifier));
                     serve_tls(build_app_with_quota(server, Some(quota))).await
                 }
             };
-            let (hosted_a, hosted_a_task) = make_hosted_replica(quota_a.clone()).await;
-            let (hosted_b, hosted_b_task) = make_hosted_replica(quota_b.clone()).await;
+            // quota-a hashes to shard 1 and quota-b to shard 0.
+            let (hosted_a, hosted_a_task) = make_hosted_replica(quota_a.clone(), 1).await;
+            let (hosted_b, hosted_b_task) = make_hosted_replica(quota_b.clone(), 0).await;
+            let duplicate = PgQuota::fixture().await;
+            assert!(crate::distributed_quota::ScratchpadShard::claim(
+                duplicate, 1, 3, 1, Duration::from_secs(60)
+            ).await.is_err());
             let hosted_token = signed_token("quota-a", "analytics:read");
             quota_a.fixture_start_new_window().await;
             let denied = call_at(
@@ -1795,27 +1858,29 @@ mod tests {
             ))
             .await;
             assert_eq!(opened["ok"], true, "{opened}");
-            let wrong_replica = payload(call_at(
+            let wrong_replica = call_at(
                 &hosted_b,
                 hosted_token.clone(),
                 "fixture-google-a",
                 "scratchpad_list_sessions",
                 json!({}),
-            ))
-            .await;
-            assert_eq!(wrong_replica["ok"], true, "{wrong_replica}");
-            assert_eq!(wrong_replica["data"]["returned"], 0);
-            let exhausted = call_at(
+            )
+            .send()
+            .await
+            .unwrap();
+            assert_eq!(wrong_replica.status(), StatusCode::CONFLICT);
+            assert_eq!(wrong_replica.headers()["x-ga4-scratchpad-shard"], "1");
+            // A rotated credential cannot obtain a second session against
+            // the same stable principal's local allocation.
+            let rotated = payload(call_at(
                 &hosted_a,
                 hosted_token,
                 "fixture-google-a-rotated",
                 "scratchpad_open_session",
                 session.clone(),
-            )
-            .send()
-            .await
-            .unwrap();
-            assert_eq!(exhausted.status(), StatusCode::TOO_MANY_REQUESTS);
+            ))
+            .await;
+            assert_eq!(rotated["ok"], false, "{rotated}");
             let other_principal = payload(call_at(
                 &hosted_b,
                 signed_token("quota-b", "analytics:read"),

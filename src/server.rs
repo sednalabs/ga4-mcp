@@ -218,6 +218,15 @@ impl ServerHandler for AnalyticsMcp {
             )
             .await;
 
+            // Recheck connection-bound ownership after the tool executes.
+            // A disconnected old replica must not return a scratchpad result.
+            if let Some(verifier) = &self.hosted_scratchpad
+                && tool_name.starts_with("scratchpad_")
+                && !verifier.shard_ready().await
+            {
+                return Ok(contract::error(AnalyticsError::policy_denied("scratchpad_shard_unavailable", tool_name), 0).into());
+            }
+
             match &result {
                 Ok(response) => {
                     emit_event(

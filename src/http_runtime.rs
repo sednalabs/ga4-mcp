@@ -79,7 +79,19 @@ pub async fn run_http_server(mut server: AnalyticsMcp, mut settings: HttpSetting
     )?;
     let auth_layer = build_auth_surface_layer(&settings).await?;
     let router = match crate::distributed_quota::PgQuota::from_env().await? {
-        Some(quota) => build_http_router_with_quota(server, &settings, auth_layer, quota)?,
+        Some(quota) => {
+            if let Some(verifier) = server.hosted_scratchpad.as_mut() {
+                let index = std::env::var("GA4_MCP_SCRATCHPAD_SHARD")
+                    .ok()
+                    .and_then(|raw| raw.parse::<i32>().ok())
+                    .ok_or_else(|| anyhow!("hosted scratchpad requires an operator shard index"))?;
+                Arc::get_mut(verifier)
+                    .ok_or_else(|| anyhow!("scratchpad verifier already shared"))?
+                    .claim_shard(quota.clone(), server.scratchpad_sessions.as_ref(), index)
+                    .await?;
+            }
+            build_http_router_with_quota(server, &settings, auth_layer, quota)?
+        }
         None if server.hosted_scratchpad.is_some() => {
             return Err(anyhow!("hosted scratchpad requires shared quota admission"));
         }
@@ -163,7 +175,7 @@ pub(crate) fn build_http_router_with_quota(
     use crate::config::{CapabilityProfile, UpstreamTokenSource};
     let allowed_profile = match server.capability_profile() {
         CapabilityProfile::ReadOnly => server.hosted_scratchpad.is_none(),
-        CapabilityProfile::Scratchpad => server.hosted_scratchpad.is_some(),
+        CapabilityProfile::Scratchpad => server.hosted_scratchpad.as_ref().is_some_and(|v| v.shard.is_some()),
         _ => false,
     };
     if !settings.stateless_http
@@ -269,6 +281,7 @@ fn build_http_router_inner(
         allow_mcp_auth_headers: server.accepts_upstream_request_tokens(),
     };
     let quota_readiness = quota.clone();
+    let shard_readiness = server.hosted_scratchpad.as_ref().and_then(|v| v.shard.clone());
     let router = Router::new().nest_service("/mcp", mcp_service);
     let router = if quota_readiness.is_none() {
         router.route("/health", get(health))
@@ -289,6 +302,7 @@ fn build_http_router_inner(
                 authenticator.clone(),
                 server.upstream_token_header().to_string(),
                 quota,
+                shard_readiness.clone(),
             ),
             crate::hosted_scratchpad::verify_hosted_mcp_request,
         ))
@@ -326,8 +340,11 @@ fn build_http_router_inner(
             "/health",
             get(move || {
                 let quota = quota.clone();
+                let shard = shard_readiness.clone();
                 async move {
-                    if quota.ready().await == Some(true) {
+                    if quota.ready().await == Some(true)
+                        && match &shard { Some(shard) => shard.ready().await, None => true }
+                    {
                         (StatusCode::OK, Json(json!({"status": "ok"})))
                     } else {
                         (

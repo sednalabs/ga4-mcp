@@ -208,6 +208,94 @@ impl PgQuota {
     }
 }
 
+/// Exclusive connection-bound ownership of one fixed scratchpad partition.
+pub(crate) struct ScratchpadShard {
+    quota: Arc<PgQuota>,
+    index: i32,
+    count: i32,
+    local: i32,
+    principal: i32,
+    ttl: i32,
+}
+
+impl ScratchpadShard {
+    pub(crate) async fn claim(
+        quota: Arc<PgQuota>,
+        index: i32,
+        local: usize,
+        principal: usize,
+        ttl: Duration,
+    ) -> Result<Arc<Self>> {
+        let local = i32::try_from(local)?;
+        let principal = i32::try_from(principal)?;
+        let seconds = i32::try_from(ttl.as_secs())?;
+        if ttl != Duration::from_secs(seconds as u64) {
+            return Err(anyhow!("scratchpad shard requires a whole-second TTL"));
+        }
+        let count: i32 = tokio::time::timeout(
+            QUERY_TIMEOUT,
+            quota.client.query_one(
+                "SELECT ga4_mcp_quota.claim_scratchpad_shard($1, $2, $3, $4)",
+                &[&index, &local, &principal, &seconds],
+            ),
+        )
+        .await
+        .map_err(|_| anyhow!("scratchpad shard admission timed out"))?
+        .map_err(|_| anyhow!("scratchpad shard policy unavailable"))?
+        .try_get(0)
+        .map_err(|_| anyhow!("invalid scratchpad shard response"))?;
+        if !(1..=64).contains(&count) || !(0..count).contains(&index) {
+            return Err(anyhow!("scratchpad shard policy or exclusive ownership denied"));
+        }
+        Ok(Arc::new(Self {
+            quota,
+            index,
+            count,
+            local,
+            principal,
+            ttl: seconds,
+        }))
+    }
+
+    pub(crate) async fn ready(&self) -> bool {
+        let Ok(_permit) = self.quota.inflight.try_acquire() else {
+            return false;
+        };
+        tokio::time::timeout(
+            QUERY_TIMEOUT,
+            self.quota.client.query_one(
+                "SELECT ga4_mcp_quota.scratchpad_shard_ready($1, $2, $3, $4, $5)",
+                &[&self.index, &self.count, &self.local, &self.principal, &self.ttl],
+            ),
+        )
+        .await
+        .ok()
+        .and_then(Result::ok)
+        .and_then(|row| row.try_get::<_, bool>(0).ok())
+        == Some(true)
+    }
+
+    // Stable verified principal, not a session ID or Google credential epoch.
+    // No redirect or credential forwarding; the operator owns the route map.
+    pub(crate) async fn routing_denial(&self, issuer: &str, subject: &str) -> Option<Response> {
+        if !self.ready().await {
+            return Some(StatusCode::SERVICE_UNAVAILABLE.into_response());
+        }
+        let Some(key) = principal_key(issuer, subject) else {
+            return Some(StatusCode::UNAUTHORIZED.into_response());
+        };
+        let target = (u32::from_be_bytes(key[..4].try_into().expect("four bytes"))
+            % self.count as u32) as i32;
+        if target != self.index {
+            return Some((
+                StatusCode::CONFLICT,
+                [("x-ga4-scratchpad-shard", target.to_string())],
+            ).into_response());
+        }
+        None
+    }
+}
+
 fn principal_key(issuer: &str, subject: &str) -> Option<[u8; 32]> {
     if issuer.is_empty()
         || issuer.len() > 2048

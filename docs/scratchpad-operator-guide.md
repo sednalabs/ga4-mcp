@@ -331,6 +331,12 @@ Tool: `scratchpad_close_session`
 - Session, table, row, SQL-size, memory, and timeout limits are enforced fail-closed.
 - Session data is isolated by `session_id` and expires by configured TTL.
 
+## Hosted routing (contained, not yet enabled)
+
+The hosted scratchpad qualification uses an operator-owned PostgreSQL shard policy in `ga4_mcp_quota.scratchpad_policy` and one exclusive database connection per shard. A shard is chosen from the verified MCP issuer and subject, not a caller-supplied session ID or Google access token. Divide the global session capacity into fixed per-shard allocations (integer quotient plus one for each of the first remainder shards). The local manager's configured maximum, per-principal maximum and TTL must match the database policy exactly. Each principal maps to one shard even after upstream credential rotation. Duplicate ownership, mismatched policy and unavailable database state deny admission.
+
+Set the operator's `GA4_MCP_SCRATCHPAD_SHARD` to the zero-based shard index. A valid request to a different shard receives HTTP 409 with the numeric `x-ga4-scratchpad-shard` header before spending its request allowance. Route only to the operator-configured trusted shard endpoint; do not redirect credentials based on arbitrary request inputs. Existing per-request Google subject and property authority checks remain mandatory. Scratchpad contents are not replicated or migrated; replacement invalidates local sessions and a client must reconstruct them. Drain every hosted replica before changing shard count, capacities or TTL. The production activation guard remains disabled until deployed routing, restart, expiry and failure qualification are complete. Read-only replicas remain independent of this optional policy.
+
 ## Troubleshooting
 
 - `SCRATCHPAD_SQL_REJECTED`: query violates read-only policy or includes restricted DuckDB constructs.
