@@ -212,6 +212,9 @@ def main(root):
                 headers.update({"Content-Type": "application/json",
                                 "MCP-Protocol-Version": "2026-07-28",
                                 "MCP-Method": body["method"]})
+                # Named MCP operations require the matching routing header.
+                if body["method"] == "tools/call":
+                    headers["MCP-Name"] = body["params"]["name"]
             try:
                 conn.request("POST" if body else "GET", path,
                              json.dumps(body).encode() if body else None, headers)
@@ -323,7 +326,7 @@ def main(root):
         # Second principal receives the remaining global slot, but its MCP
         # credential must never substitute for a missing Google credential.
         status, payload = request(ip_b, "/mcp", report, token_b)
-        assert status == 200
+        assert status == 200, f"missing Google credential: HTTP {status}"
         assert payload["result"]["structuredContent"]["ok"] is False
         assert request(ip_a, "/mcp", listing, token_b)[0] == 429
 
