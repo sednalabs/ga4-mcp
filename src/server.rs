@@ -224,7 +224,11 @@ impl ServerHandler for AnalyticsMcp {
                 && tool_name.starts_with("scratchpad_")
                 && !verifier.shard_ready().await
             {
-                return Ok(contract::error(AnalyticsError::policy_denied("scratchpad_shard_unavailable", tool_name), 0).into());
+                return Ok(contract::error(
+                    AnalyticsError::policy_denied("scratchpad_shard_unavailable", tool_name),
+                    0,
+                )
+                .into());
             }
 
             match &result {

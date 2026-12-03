@@ -1821,7 +1821,8 @@ mod tests {
                         shard: None,
                         dispatch_fixture: true,
                     };
-                    verifier.claim_shard(quota.clone(), server.scratchpad_sessions.as_ref(), index)
+                    verifier
+                        .claim_shard(quota.clone(), server.scratchpad_sessions.as_ref(), index)
                         .await
                         .unwrap();
                     server.hosted_scratchpad = Some(Arc::new(verifier));
@@ -1831,10 +1832,30 @@ mod tests {
             // quota-a hashes to shard 1 and quota-b to shard 0.
             let (hosted_a, hosted_a_task) = make_hosted_replica(quota_a.clone(), 1).await;
             let (hosted_b, hosted_b_task) = make_hosted_replica(quota_b.clone(), 0).await;
+            let invalid_policy = PgQuota::fixture().await;
+            assert!(
+                crate::distributed_quota::ScratchpadShard::claim(
+                    invalid_policy,
+                    1,
+                    4,
+                    1,
+                    Duration::from_secs(60)
+                )
+                .await
+                .is_err()
+            );
             let duplicate = PgQuota::fixture().await;
-            assert!(crate::distributed_quota::ScratchpadShard::claim(
-                duplicate, 1, 3, 1, Duration::from_secs(60)
-            ).await.is_err());
+            assert!(
+                crate::distributed_quota::ScratchpadShard::claim(
+                    duplicate,
+                    1,
+                    3,
+                    1,
+                    Duration::from_secs(60)
+                )
+                .await
+                .is_err()
+            );
             let hosted_token = signed_token("quota-a", "analytics:read");
             quota_a.fixture_start_new_window().await;
             let denied = call_at(
@@ -1911,6 +1932,34 @@ mod tests {
             .await
             .unwrap();
             assert_eq!(unavailable.status(), StatusCode::SERVICE_UNAVAILABLE);
+            // Replacement owns the same shard only after its old backend
+            // loses the lock. A fresh private root cannot inherit old sessions.
+            let replacement_quota = PgQuota::fixture().await;
+            replacement_quota.fixture_start_new_window().await;
+            let (replacement, replacement_task) =
+                make_hosted_replica(replacement_quota, 0).await;
+            let inventory = payload(call_at(
+                &replacement,
+                signed_token("quota-b", "analytics:read"),
+                "fixture-google-b",
+                "scratchpad_list_sessions",
+                json!({}),
+            ))
+            .await;
+            assert_eq!(inventory["ok"], true, "{inventory}");
+            assert_eq!(inventory["data"]["returned"], 0);
+            let old = call_at(
+                &hosted_b,
+                signed_token("quota-b", "analytics:read"),
+                "fixture-google-b",
+                "scratchpad_list_sessions",
+                json!({}),
+            )
+            .send()
+            .await
+            .unwrap();
+            assert_eq!(old.status(), StatusCode::SERVICE_UNAVAILABLE);
+            replacement_task.abort();
             hosted_a_task.abort();
             hosted_b_task.abort();
             assert_eq!(

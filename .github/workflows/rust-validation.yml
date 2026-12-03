@@ -60,6 +60,7 @@ jobs:
           SQL
           sudo -u postgres psql -v ON_ERROR_STOP=1 -d ga4_quota_fixture -c 'GRANT EXECUTE ON FUNCTION pg_catalog.pg_control_system() TO runner'
           sudo -u postgres psql -v ON_ERROR_STOP=1 -d ga4_quota_fixture -f deploy/postgres/ga4-read-quota.sql
+          sudo -u postgres psql -v ON_ERROR_STOP=1 -d ga4_quota_fixture -f deploy/postgres/ga4-scratchpad-shards.sql
           sudo -u postgres psql -v ON_ERROR_STOP=1 -d ga4_quota_fixture \
             -c 'INSERT INTO ga4_mcp_quota.policy (max_global, max_per_principal) VALUES (3, 2)'
           sudo -u postgres psql -v ON_ERROR_STOP=1 -d ga4_quota_fixture \

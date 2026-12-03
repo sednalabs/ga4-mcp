@@ -245,7 +245,9 @@ impl ScratchpadShard {
         .try_get(0)
         .map_err(|_| anyhow!("invalid scratchpad shard response"))?;
         if !(1..=64).contains(&count) || !(0..count).contains(&index) {
-            return Err(anyhow!("scratchpad shard policy or exclusive ownership denied"));
+            return Err(anyhow!(
+                "scratchpad shard policy or exclusive ownership denied"
+            ));
         }
         Ok(Arc::new(Self {
             quota,
@@ -265,14 +267,20 @@ impl ScratchpadShard {
             QUERY_TIMEOUT,
             self.quota.client.query_one(
                 "SELECT ga4_mcp_quota.scratchpad_shard_ready($1, $2, $3, $4, $5)",
-                &[&self.index, &self.count, &self.local, &self.principal, &self.ttl],
+                &[
+                    &self.index,
+                    &self.count,
+                    &self.local,
+                    &self.principal,
+                    &self.ttl,
+                ],
             ),
         )
         .await
         .ok()
         .and_then(Result::ok)
         .and_then(|row| row.try_get::<_, bool>(0).ok())
-        == Some(true)
+            == Some(true)
     }
 
     // Stable verified principal, not a session ID or Google credential epoch.
@@ -287,10 +295,13 @@ impl ScratchpadShard {
         let target = (u32::from_be_bytes(key[..4].try_into().expect("four bytes"))
             % self.count as u32) as i32;
         if target != self.index {
-            return Some((
-                StatusCode::CONFLICT,
-                [("x-ga4-scratchpad-shard", target.to_string())],
-            ).into_response());
+            return Some(
+                (
+                    StatusCode::CONFLICT,
+                    [("x-ga4-scratchpad-shard", target.to_string())],
+                )
+                    .into_response(),
+            );
         }
         None
     }

@@ -175,7 +175,10 @@ pub(crate) fn build_http_router_with_quota(
     use crate::config::{CapabilityProfile, UpstreamTokenSource};
     let allowed_profile = match server.capability_profile() {
         CapabilityProfile::ReadOnly => server.hosted_scratchpad.is_none(),
-        CapabilityProfile::Scratchpad => server.hosted_scratchpad.as_ref().is_some_and(|v| v.shard.is_some()),
+        CapabilityProfile::Scratchpad => server
+            .hosted_scratchpad
+            .as_ref()
+            .is_some_and(|v| v.shard.is_some()),
         _ => false,
     };
     if !settings.stateless_http
@@ -281,7 +284,10 @@ fn build_http_router_inner(
         allow_mcp_auth_headers: server.accepts_upstream_request_tokens(),
     };
     let quota_readiness = quota.clone();
-    let shard_readiness = server.hosted_scratchpad.as_ref().and_then(|v| v.shard.clone());
+    let shard_readiness = server
+        .hosted_scratchpad
+        .as_ref()
+        .and_then(|v| v.shard.clone());
     let router = Router::new().nest_service("/mcp", mcp_service);
     let router = if quota_readiness.is_none() {
         router.route("/health", get(health))
@@ -343,7 +349,10 @@ fn build_http_router_inner(
                 let shard = shard_readiness.clone();
                 async move {
                     if quota.ready().await == Some(true)
-                        && match &shard { Some(shard) => shard.ready().await, None => true }
+                        && match &shard {
+                            Some(shard) => shard.ready().await,
+                            None => true,
+                        }
                     {
                         (StatusCode::OK, Json(json!({"status": "ok"})))
                     } else {
