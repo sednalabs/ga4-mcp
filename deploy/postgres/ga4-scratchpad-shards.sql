@@ -15,7 +15,7 @@ CREATE TABLE ga4_mcp_quota.scratchpad_policy (
 CREATE FUNCTION ga4_mcp_quota.claim_scratchpad_shard(
     p_shard integer, p_local integer, p_principal integer, p_ttl integer
 ) RETURNS integer
-LANGUAGE plpgsql SECURITY DEFINER SET search_path = pg_catalog AS $
+LANGUAGE plpgsql SECURITY DEFINER SET search_path = pg_catalog AS $$
 DECLARE
     p ga4_mcp_quota.scratchpad_policy%ROWTYPE;
 BEGIN
@@ -38,12 +38,12 @@ BEGIN
     END IF;
     RETURN p.shards;
 END;
-$;
+$$;
 
 CREATE FUNCTION ga4_mcp_quota.scratchpad_shard_ready(
     p_shard integer, p_shards integer, p_local integer, p_principal integer, p_ttl integer
 ) RETURNS boolean
-LANGUAGE sql SECURITY DEFINER SET search_path = pg_catalog AS $
+LANGUAGE sql SECURITY DEFINER SET search_path = pg_catalog AS $$
     SELECT EXISTS (
         SELECT 1 FROM ga4_mcp_quota.scratchpad_policy p
         WHERE p.singleton AND p.shards = p_shards
@@ -56,7 +56,7 @@ LANGUAGE sql SECURITY DEFINER SET search_path = pg_catalog AS $
                     AND classid = 1195455571::oid AND objid = p_shard::oid
                     AND objsubid = 2 AND granted AND mode = 'ExclusiveLock')
     );
-$;
+$$;
 
 REVOKE ALL ON ga4_mcp_quota.scratchpad_policy FROM PUBLIC, ga4_mcp_quota_runtime;
 REVOKE ALL ON FUNCTION ga4_mcp_quota.claim_scratchpad_shard(integer, integer, integer, integer) FROM PUBLIC;
