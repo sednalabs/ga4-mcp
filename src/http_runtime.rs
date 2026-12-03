@@ -78,7 +78,10 @@ pub async fn run_http_server(mut server: AnalyticsMcp, mut settings: HttpSetting
         server.upstream_token_header(),
     )?;
     let auth_layer = build_auth_surface_layer(&settings).await?;
-    let router = build_http_router(server, &settings, auth_layer)?;
+    let router = match crate::distributed_quota::PgQuota::from_env().await? {
+        Some(quota) => build_http_router_with_quota(server, &settings, auth_layer, quota)?,
+        None => build_http_router(server, &settings, auth_layer)?,
+    };
 
     mcp_toolkit_observability::emit_event(
         mcp_toolkit_observability::Level::INFO,
@@ -143,7 +146,35 @@ pub(crate) fn build_http_router(
     settings: &HttpSettings,
     auth_layer: Option<(AuthSurfaceLayer, Arc<Authenticator>)>,
 ) -> Result<Router> {
-    build_http_router_inner(server, settings, auth_layer, None, None)
+    build_http_router_inner(server, settings, auth_layer, None, None, None)
+}
+
+// Shared quota is deliberately limited to the external strict read-only route.
+// Native browser OAuth and hosted scratchpad remain separate activation gates.
+pub(crate) fn build_http_router_with_quota(
+    server: AnalyticsMcp,
+    settings: &HttpSettings,
+    auth_layer: Option<(AuthSurfaceLayer, Arc<Authenticator>)>,
+    quota: Arc<crate::distributed_quota::PgQuota>,
+) -> Result<Router> {
+    use crate::config::{CapabilityProfile, UpstreamTokenSource};
+    if !settings.stateless_http
+        || !settings.auth.enabled
+        || settings.auth.auth_config.mode != mcp_toolkit_auth::AuthMode::Jwks
+        || !settings.auth.auth_config.strict_oauth
+        || settings.auth.required_scopes.is_empty()
+        || server.capability_profile() != CapabilityProfile::ReadOnly
+        || server.hosted_scratchpad.is_some()
+        || server.upstream_token_source() != UpstreamTokenSource::RequestHeader
+        || server.client.upstream_token_source() != UpstreamTokenSource::RequestHeader
+        || server.upstream_token_header() != server.client.upstream_token_header()
+        || auth_layer.is_none()
+    {
+        return Err(anyhow!(
+            "distributed quota requires strict authenticated stateless read-only HTTP"
+        ));
+    }
+    build_http_router_inner(server, settings, auth_layer, None, None, Some(quota))
 }
 
 /// Assemble a contained, native OAuth read-only resource router for offline
@@ -204,6 +235,7 @@ pub(crate) fn build_native_read_only_router_with_routes(
         Some(auth_layer),
         Some(dispatch),
         native_routes,
+        None,
     )
 }
 
@@ -213,6 +245,7 @@ fn build_http_router_inner(
     auth_layer: Option<(AuthSurfaceLayer, Arc<Authenticator>)>,
     native: Option<crate::google_native_oauth::NativeGrantDispatch>,
     native_routes: Option<Router>,
+    quota: Option<Arc<crate::distributed_quota::PgQuota>>,
 ) -> Result<Router> {
     let server_factory = server.clone();
     let runtime = build_local_streamable_http_service(
@@ -228,10 +261,25 @@ fn build_http_router_inner(
         settings: settings.clone(),
         allow_mcp_auth_headers: server.accepts_upstream_request_tokens(),
     };
-    let router = Router::new()
-        .route("/health", get(health))
-        .nest_service("/mcp", mcp_service);
-    let router = if let Some(dispatch) = native {
+    let quota_readiness = quota.clone();
+    let router = Router::new().nest_service("/mcp", mcp_service);
+    let router = if quota_readiness.is_none() {
+        router.route("/health", get(health))
+    } else {
+        router
+    };
+    let router = if let Some(quota) = quota {
+        let (_, authenticator) = auth_layer
+            .as_ref()
+            .ok_or_else(|| anyhow!("distributed quota requires authenticated HTTP"))?;
+        router.layer(middleware::from_fn_with_state(
+            crate::distributed_quota::QuotaGuard {
+                authenticator: authenticator.clone(),
+                quota,
+            },
+            crate::distributed_quota::enforce,
+        ))
+    } else if let Some(dispatch) = native {
         router.layer(middleware::from_fn_with_state(
             dispatch,
             crate::google_native_oauth::dispatch_native_google_grant,
@@ -261,6 +309,27 @@ fn build_http_router_inner(
     }
     if let Some(routes) = native_routes {
         router = router.merge(routes);
+    }
+    // Only the opt-in quota profile exposes this exact readiness route.
+    // Keep the auth surface's unmatched-route deny policy for everything else.
+    // The host and client-IP guards below still cover readiness.
+    if let Some(quota) = quota_readiness {
+        router = router.merge(Router::new().route(
+            "/health",
+            get(move || {
+                let quota = quota.clone();
+                async move {
+                    if quota.ready().await == Some(true) {
+                        (StatusCode::OK, Json(json!({"status": "ok"})))
+                    } else {
+                        (
+                            StatusCode::SERVICE_UNAVAILABLE,
+                            Json(json!({"status": "unavailable"})),
+                        )
+                    }
+                }
+            }),
+        ));
     }
     // Axum executes the last-added layer first. Transport admission must
     // precede auth, including discovery responses handled by AuthSurfaceLayer.

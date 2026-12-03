@@ -917,35 +917,45 @@ mod tests {
             max_sessions_per_principal: 1,
             dispatch_fixture: true,
         }));
-        let build_app = |server: AnalyticsMcp| {
-            let (authenticator, auth_layer, auth_config) = build_auth();
-            let http_settings = HttpSettings {
-                bind_addr: "127.0.0.1:0".parse().unwrap(),
-                allow_non_loopback: false,
-                allow_local_single_user_scratchpad_http: false,
-                allowed_hosts: HashSet::from(["127.0.0.1".to_owned()]),
-                allowed_cidrs: vec!["127.0.0.1/32".parse().unwrap()],
-                tls_cert_path: None,
-                tls_key_path: None,
-                auth: crate::http_config::HttpAuthSettings {
-                    enabled: true,
-                    realm: "fixture".to_owned(),
-                    resource_url: Some(RESOURCE.to_owned()),
-                    issuer: Some(ISSUER.to_owned()),
-                    required_scopes: vec!["analytics:read".to_owned()],
-                    scopes_supported: vec!["analytics:read".to_owned()],
-                    allowed_client_ids: Vec::new(),
-                    auth_config,
-                },
-                stateless_http: true,
+        let build_app_with_quota =
+            |server: AnalyticsMcp, quota: Option<Arc<crate::distributed_quota::PgQuota>>| {
+                let (authenticator, auth_layer, auth_config) = build_auth();
+                let http_settings = HttpSettings {
+                    bind_addr: "127.0.0.1:0".parse().unwrap(),
+                    allow_non_loopback: false,
+                    allow_local_single_user_scratchpad_http: false,
+                    allowed_hosts: HashSet::from(["127.0.0.1".to_owned()]),
+                    allowed_cidrs: vec!["127.0.0.1/32".parse().unwrap()],
+                    tls_cert_path: None,
+                    tls_key_path: None,
+                    auth: crate::http_config::HttpAuthSettings {
+                        enabled: true,
+                        realm: "fixture".to_owned(),
+                        resource_url: Some(RESOURCE.to_owned()),
+                        issuer: Some(ISSUER.to_owned()),
+                        required_scopes: vec!["analytics:read".to_owned()],
+                        scopes_supported: vec!["analytics:read".to_owned()],
+                        allowed_client_ids: Vec::new(),
+                        auth_config,
+                    },
+                    stateless_http: true,
+                };
+                match quota {
+                    Some(quota) => crate::http_runtime::build_http_router_with_quota(
+                        server,
+                        &http_settings,
+                        Some((auth_layer, authenticator)),
+                        quota,
+                    ),
+                    None => crate::http_runtime::build_http_router(
+                        server,
+                        &http_settings,
+                        Some((auth_layer, authenticator)),
+                    ),
+                }
+                .unwrap()
             };
-            crate::http_runtime::build_http_router(
-                server,
-                &http_settings,
-                Some((auth_layer, authenticator)),
-            )
-            .unwrap()
-        };
+        let build_app = |server| build_app_with_quota(server, None);
         let (endpoint, task) = serve_tls(build_app(server.clone())).await;
         let http = Client::builder()
             .no_proxy()
@@ -1588,7 +1598,7 @@ mod tests {
             read_b,
             "fixture-google-b",
             "run_report",
-            report_args,
+            report_args.clone(),
         ))
         .await;
         assert_eq!(after_replica_shutdown["ok"], true);
@@ -1599,6 +1609,152 @@ mod tests {
         );
         assert_eq!(report_calls.load(Ordering::SeqCst), 9);
         read_replicas[1].1.abort();
+
+        // The required hosted fixture provisions a real, isolated PostgreSQL
+        // database with a non-owner runtime role and global=3/principal=2.
+        // Ordinary developer tests do not connect to an external database.
+        #[cfg(target_os = "linux")]
+        if std::env::var("GA4_MCP_QUOTA_PG_FIXTURE").as_deref() == Ok("1") {
+            use crate::distributed_quota::PgQuota;
+            let quota_a = PgQuota::fixture().await;
+            let quota_b = PgQuota::fixture().await;
+            let mut quota_replicas = Vec::new();
+            let make_replica = |quota: Arc<PgQuota>| {
+                let read_settings = &read_settings;
+                let provider_url = &provider_url;
+                let build_app_with_quota = &build_app_with_quota;
+                async move {
+                    let mut client =
+                        crate::ga_client::AnalyticsApiClient::from_settings(read_settings)
+                            .await
+                            .unwrap();
+                    client.install_report_fixture(provider_url);
+                    let engine: SharedScratchpadEngine = Arc::new(DuckDbEngine::new().unwrap());
+                    let manager = Arc::new(
+                        ScratchpadSessionManager::new(
+                            engine,
+                            ScratchpadSessionConfig::new(Duration::from_secs(60), 3, 4, 100, 128),
+                        )
+                        .unwrap(),
+                    );
+                    let server = AnalyticsMcp::new(
+                        Arc::new(client),
+                        manager,
+                        CapabilityProfile::ReadOnly,
+                        UpstreamTokenSource::RequestHeader,
+                        "x-google-token".to_owned(),
+                    );
+                    serve_tls(build_app_with_quota(server, Some(quota))).await
+                }
+            };
+            quota_replicas.push(make_replica(quota_a.clone()).await);
+            quota_replicas.push(make_replica(quota_b.clone()).await);
+            let health = quota_replicas[1].0.replace("/mcp", "/health");
+            let ready = http.get(&health).send().await.unwrap();
+            assert_eq!(ready.status(), StatusCode::OK);
+            assert_eq!(
+                ready.json::<serde_json::Value>().await.unwrap(),
+                json!({"status": "ok"})
+            );
+            let unknown = quota_replicas[1].0.replace("/mcp", "/health/unknown");
+            assert_eq!(
+                http.get(unknown).send().await.unwrap().status(),
+                StatusCode::NOT_FOUND
+            );
+            quota_a.fixture_prepare_window().await;
+            let quota_call = |index: usize, subject: &str, google: &'static str| {
+                call_at(
+                    &quota_replicas[index].0,
+                    signed_token(subject, "analytics:read"),
+                    google,
+                    "run_report",
+                    report_args.clone(),
+                )
+            };
+
+            let (first, second, third) = tokio::join!(
+                quota_call(0, "quota-a", "fixture-google-a").send(),
+                quota_call(1, "quota-a", "fixture-google-a").send(),
+                quota_call(0, "quota-a", "fixture-google-a").send(),
+            );
+            let mut admitted = 0;
+            for result in [first, second, third] {
+                let response = result.unwrap();
+                match response.status() {
+                    StatusCode::OK => {
+                        admitted += 1;
+                        let body: serde_json::Value = response.json().await.unwrap();
+                        assert!(body.to_string().contains("only-a"));
+                    }
+                    StatusCode::TOO_MANY_REQUESTS => {}
+                    status => panic!("unexpected quota status: {status}"),
+                }
+            }
+            assert_eq!(admitted, 2);
+            let (first, second) = tokio::join!(
+                quota_call(0, "quota-b", "fixture-google-b").send(),
+                quota_call(1, "quota-b", "fixture-google-b").send(),
+            );
+            let mut admitted = 0;
+            for result in [first, second] {
+                let response = result.unwrap();
+                match response.status() {
+                    StatusCode::OK => {
+                        admitted += 1;
+                        let body: serde_json::Value = response.json().await.unwrap();
+                        assert!(body.to_string().contains("only-b"));
+                    }
+                    StatusCode::TOO_MANY_REQUESTS => {}
+                    status => panic!("unexpected quota status: {status}"),
+                }
+            }
+            assert_eq!(admitted, 1);
+            assert_eq!(report_calls.load(Ordering::SeqCst), 12);
+
+            // A separate test process and fresh connection cannot reset the
+            // budget. The executable and filter are fixed, not request inputs.
+            let child = std::process::Command::new("/proc/self/exe")
+                .args([
+                    "--exact",
+                    "distributed_quota::tests::child_observes_exhausted_budget",
+                    "--ignored",
+                ])
+                .output()
+                .unwrap();
+            assert!(child.status.success());
+            assert!(String::from_utf8_lossy(&child.stdout).contains("1 passed"));
+
+            quota_replicas[0].1.abort();
+            let (restarted, restarted_task) = make_replica(PgQuota::fixture().await).await;
+            let denied = call_at(
+                &restarted,
+                signed_token("quota-a", "analytics:read"),
+                "fixture-google-a",
+                "run_report",
+                report_args.clone(),
+            )
+            .send()
+            .await
+            .unwrap();
+            assert_eq!(denied.status(), StatusCode::TOO_MANY_REQUESTS);
+
+            quota_b.fixture_disconnect().await;
+            assert_eq!(
+                http.get(health).send().await.unwrap().status(),
+                StatusCode::SERVICE_UNAVAILABLE
+            );
+            assert_eq!(
+                quota_call(1, "quota-c", "fixture-google-a")
+                    .send()
+                    .await
+                    .unwrap()
+                    .status(),
+                StatusCode::SERVICE_UNAVAILABLE
+            );
+            assert_eq!(report_calls.load(Ordering::SeqCst), 12);
+            quota_replicas[1].1.abort();
+            restarted_task.abort();
+        }
         provider_task.abort();
         jwks_task.abort();
     }

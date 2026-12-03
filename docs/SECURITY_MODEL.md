@@ -254,3 +254,40 @@ profile across replicas or treat per-process limits as deployment-wide quotas.
 The offline dispatch fixture exercises the production router and independently
 constructed replicas; it does not qualify native TLS deployment, distributed
 quota custody, or shared storage.
+
+
+## Opt-in shared read-only HTTP admission
+
+The external strict JWKS, stateless, read-only HTTP route can use the same
+operator-owned PostgreSQL quota database across replicas. Configure all of
+GA4_MCP_QUOTA_DSN, GA4_MCP_QUOTA_CLUSTER_ID and GA4_MCP_QUOTA_DATABASE, or none.
+The connection uses the toolkit's strict verified TLS and exact cluster/database
+identity check. Do not use an insecure DSN or expose it in diagnostics.
+
+An operator provisions a dedicated database, a non-owner NOLOGIN group named
+ga4_mcp_quota_runtime, and replica login roles that inherit only that group's
+quota rights. Run deploy/postgres/ga4-read-quota.sql as the quota owner, grant
+runtime roles CONNECT and execution of pg_catalog.pg_control_system() for
+identity verification, and insert the singleton policy with max_global and
+max_per_principal. Runtime roles must not own the database/schema/functions,
+inherit the owner, be superusers, or have direct policy/table writes. All
+replicas of this quota domain must use the same database and policy. The
+operator changes limits through the owner role, not an MCP tool.
+
+Each authenticated POST consumes one fixed 60-second database-clock global
+and verified issuer/subject allowance before provider dispatch, even when the
+subsequent tool fails. The database sees only a domain-separated digest of
+that identity, not raw credentials. One locked policy row serializes global
+and principal counters; window rollover deletes old principal counters.
+Limits are conservative fixed-window request counts, not Google billing or
+rate-limit guarantees. Clock rollback, a missing policy, failed database
+query, or connection loss denies requests; /health returns 503 when the
+configured policy is unavailable. A failed persistent connection requires
+a process restart, which does not reset database counters. No local fallback
+is allowed.
+
+This does not distribute scratchpad contents or native OAuth grants, and does
+not establish upstream Google account identity. Both existing activation
+gates remain unchanged. The hosted offline fixture uses isolated PostgreSQL,
+two independent TLS routers, a fresh connection and a separate test process;
+it does not contact Google or activate a production deployment.

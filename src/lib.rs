@@ -21,6 +21,7 @@ mod bigquery;
 mod change_history;
 pub mod config;
 pub mod contract;
+mod distributed_quota;
 pub mod error;
 pub mod ga_client;
 pub mod google_native_oauth;
