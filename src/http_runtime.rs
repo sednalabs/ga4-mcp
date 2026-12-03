@@ -80,6 +80,9 @@ pub async fn run_http_server(mut server: AnalyticsMcp, mut settings: HttpSetting
     let auth_layer = build_auth_surface_layer(&settings).await?;
     let router = match crate::distributed_quota::PgQuota::from_env().await? {
         Some(quota) => build_http_router_with_quota(server, &settings, auth_layer, quota)?,
+        None if server.hosted_scratchpad.is_some() => {
+            return Err(anyhow!("hosted scratchpad requires shared quota admission"));
+        }
         None => build_http_router(server, &settings, auth_layer)?,
     };
 
@@ -149,8 +152,8 @@ pub(crate) fn build_http_router(
     build_http_router_inner(server, settings, auth_layer, None, None, None)
 }
 
-// Shared quota is deliberately limited to the external strict read-only route.
-// Native browser OAuth and hosted scratchpad remain separate activation gates.
+// Shared quota applies to strict externally authenticated read-only and
+// contained hosted scratchpad routes. Native OAuth remains a separate gate.
 pub(crate) fn build_http_router_with_quota(
     server: AnalyticsMcp,
     settings: &HttpSettings,
@@ -158,20 +161,24 @@ pub(crate) fn build_http_router_with_quota(
     quota: Arc<crate::distributed_quota::PgQuota>,
 ) -> Result<Router> {
     use crate::config::{CapabilityProfile, UpstreamTokenSource};
+    let allowed_profile = match server.capability_profile() {
+        CapabilityProfile::ReadOnly => server.hosted_scratchpad.is_none(),
+        CapabilityProfile::Scratchpad => server.hosted_scratchpad.is_some(),
+        _ => false,
+    };
     if !settings.stateless_http
         || !settings.auth.enabled
         || settings.auth.auth_config.mode != mcp_toolkit_auth::AuthMode::Jwks
         || !settings.auth.auth_config.strict_oauth
         || settings.auth.required_scopes.is_empty()
-        || server.capability_profile() != CapabilityProfile::ReadOnly
-        || server.hosted_scratchpad.is_some()
+        || !allowed_profile
         || server.upstream_token_source() != UpstreamTokenSource::RequestHeader
         || server.client.upstream_token_source() != UpstreamTokenSource::RequestHeader
         || server.upstream_token_header() != server.client.upstream_token_header()
         || auth_layer.is_none()
     {
         return Err(anyhow!(
-            "distributed quota requires strict authenticated stateless read-only HTTP"
+            "distributed quota requires strict authenticated stateless read-only or contained hosted scratchpad HTTP"
         ));
     }
     build_http_router_inner(server, settings, auth_layer, None, None, Some(quota))
@@ -268,18 +275,7 @@ fn build_http_router_inner(
     } else {
         router
     };
-    let router = if let Some(quota) = quota {
-        let (_, authenticator) = auth_layer
-            .as_ref()
-            .ok_or_else(|| anyhow!("distributed quota requires authenticated HTTP"))?;
-        router.layer(middleware::from_fn_with_state(
-            crate::distributed_quota::QuotaGuard {
-                authenticator: authenticator.clone(),
-                quota,
-            },
-            crate::distributed_quota::enforce,
-        ))
-    } else if let Some(dispatch) = native {
+    let router = if let Some(dispatch) = native {
         router.layer(middleware::from_fn_with_state(
             dispatch,
             crate::google_native_oauth::dispatch_native_google_grant,
@@ -292,8 +288,20 @@ fn build_http_router_inner(
             crate::hosted_scratchpad::HostedAuthGuard::new(
                 authenticator.clone(),
                 server.upstream_token_header().to_string(),
+                quota,
             ),
             crate::hosted_scratchpad::verify_hosted_mcp_request,
+        ))
+    } else if let Some(quota) = quota {
+        let (_, authenticator) = auth_layer
+            .as_ref()
+            .ok_or_else(|| anyhow!("distributed quota requires authenticated HTTP"))?;
+        router.layer(middleware::from_fn_with_state(
+            crate::distributed_quota::QuotaGuard {
+                authenticator: authenticator.clone(),
+                quota,
+            },
+            crate::distributed_quota::enforce,
         ))
     } else {
         router
