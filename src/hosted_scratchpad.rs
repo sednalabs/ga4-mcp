@@ -512,8 +512,8 @@ fn start_idle_cleanup(
     root: &Arc<ScratchpadSessionManager>,
     activity: &Arc<tokio::sync::RwLock<()>>,
 ) {
-    let period = (root.config().session_ttl / 2)
-        .clamp(Duration::from_millis(50), Duration::from_secs(30));
+    let period =
+        (root.config().session_ttl / 2).clamp(Duration::from_millis(50), Duration::from_secs(30));
     let root = Arc::downgrade(root);
     let activity = Arc::downgrade(activity);
     tokio::spawn(async move {
@@ -568,8 +568,7 @@ mod tests {
         let guard = activity.clone().read_owned().await;
         let scope = root
             .for_scope(
-                bound_scope("issuer/idle", "google-idle", "token-idle", &BTreeSet::new())
-                    .unwrap(),
+                bound_scope("issuer/idle", "google-idle", "token-idle", &BTreeSet::new()).unwrap(),
                 1,
             )
             .unwrap();
