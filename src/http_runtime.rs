@@ -261,9 +261,13 @@ fn build_http_router_inner(
         settings: settings.clone(),
         allow_mcp_auth_headers: server.accepts_upstream_request_tokens(),
     };
-    let router = Router::new()
-        .route("/health", get(health))
-        .nest_service("/mcp", mcp_service);
+    let quota_readiness = quota.clone();
+    let router = Router::new().nest_service("/mcp", mcp_service);
+    let router = if quota_readiness.is_none() {
+        router.route("/health", get(health))
+    } else {
+        router
+    };
     let router = if let Some(quota) = quota {
         let (_, authenticator) = auth_layer
             .as_ref()
@@ -305,6 +309,27 @@ fn build_http_router_inner(
     }
     if let Some(routes) = native_routes {
         router = router.merge(routes);
+    }
+    // Only the opt-in quota profile exposes this exact readiness route.
+    // Keep the auth surface's unmatched-route deny policy for everything else.
+    // The host and client-IP guards below still cover readiness.
+    if let Some(quota) = quota_readiness {
+        router = router.merge(Router::new().route(
+            "/health",
+            get(move || {
+                let quota = quota.clone();
+                async move {
+                    if quota.ready().await == Some(true) {
+                        (StatusCode::OK, Json(json!({"status": "ok"})))
+                    } else {
+                        (
+                            StatusCode::SERVICE_UNAVAILABLE,
+                            Json(json!({"status": "unavailable"})),
+                        )
+                    }
+                }
+            }),
+        ));
     }
     // Axum executes the last-added layer first. Transport admission must
     // precede auth, including discovery responses handled by AuthSurfaceLayer.

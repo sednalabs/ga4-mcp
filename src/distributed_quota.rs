@@ -108,7 +108,7 @@ impl PgQuota {
         .ok()
     }
 
-    async fn ready(&self) -> Option<bool> {
+    pub(crate) async fn ready(&self) -> Option<bool> {
         let _permit = self.inflight.try_acquire().ok()?;
         tokio::time::timeout(
             QUERY_TIMEOUT,
@@ -202,13 +202,6 @@ pub(crate) struct QuotaGuard {
 
 pub(crate) async fn enforce(State(state): State<QuotaGuard>, req: Request, next: Next) -> Response {
     let path = req.uri().path();
-    if path == "/health" {
-        return if state.quota.ready().await == Some(true) {
-            next.run(req).await
-        } else {
-            StatusCode::SERVICE_UNAVAILABLE.into_response()
-        };
-    }
     if path != "/mcp" && !path.starts_with("/mcp/") {
         return next.run(req).await;
     }

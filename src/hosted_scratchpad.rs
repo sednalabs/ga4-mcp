@@ -1649,6 +1649,18 @@ mod tests {
             };
             quota_replicas.push(make_replica(quota_a.clone()).await);
             quota_replicas.push(make_replica(quota_b.clone()).await);
+            let health = quota_replicas[1].0.replace("/mcp", "/health");
+            let ready = http.get(&health).send().await.unwrap();
+            assert_eq!(ready.status(), StatusCode::OK);
+            assert_eq!(
+                ready.json::<serde_json::Value>().await.unwrap(),
+                json!({"status": "ok"})
+            );
+            let unknown = quota_replicas[1].0.replace("/mcp", "/health/unknown");
+            assert_eq!(
+                http.get(unknown).send().await.unwrap().status(),
+                StatusCode::NOT_FOUND
+            );
             quota_a.fixture_prepare_window().await;
             let quota_call = |index: usize, subject: &str, google: &'static str| {
                 call_at(
@@ -1727,7 +1739,6 @@ mod tests {
             assert_eq!(denied.status(), StatusCode::TOO_MANY_REQUESTS);
 
             quota_b.fixture_disconnect().await;
-            let health = quota_replicas[1].0.replace("/mcp", "/health");
             assert_eq!(
                 http.get(health).send().await.unwrap().status(),
                 StatusCode::SERVICE_UNAVAILABLE

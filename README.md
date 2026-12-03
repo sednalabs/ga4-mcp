@@ -461,7 +461,7 @@ as distributed authorization or enable shared scratchpads. See the
 - When `GOOGLE_ANALYTICS_MCP_UPSTREAM_TOKEN_SOURCE=request_header` (or `request_header_or_config`), request tokens are accepted and used per call.
 - A `request_header` runtime does not load server OAuth client files, initialize local ADC providers or acquire configured credentials. Explicit local `auth status` / `auth doctor` diagnostics can still inspect configured credentials; they do not qualify a hosted request token.
 - `request_header_or_config` is the local convenience mode: request token first, ADC/OAuth-refresh fallback second.
-- `/health` is not auto-whitelisted by the auth surface; when inbound auth is enabled, unauthenticated health checks are denied unless you front the route separately.
+- `/health` is not auto-whitelisted by the auth surface; when inbound auth is enabled, unauthenticated health checks are denied unless you front the route separately. The opt-in PostgreSQL quota profile exposes only the exact readiness route, still behind host/IP admission, returning minimal status (200 or 503) without authentication; other paths remain subject to the existing auth surface.
 - Inbound OAuth verification (when enabled) is for MCP access control. Upstream GA token source is independently controlled by `GOOGLE_ANALYTICS_MCP_UPSTREAM_TOKEN_SOURCE`.
 - For non-loopback exposure with auth enabled, strict OAuth parsing is required and configured auth URLs must use `https://`.
 
