@@ -10,6 +10,8 @@ on:
       - LICENSE
       - 'src/**'
       - 'spec/**'
+      - scripts/qualify_packaged_quota.py
+      - deploy/postgres/ga4-read-quota.sql
       - .dockerignore
       - docs/container.md
       - .github/workflows/container-smoke.yml
@@ -24,6 +26,8 @@ on:
       - LICENSE
       - 'src/**'
       - 'spec/**'
+      - scripts/qualify_packaged_quota.py
+      - deploy/postgres/ga4-read-quota.sql
       - docs/container.md
       - .github/workflows/container-smoke.yml
   workflow_dispatch:
@@ -191,3 +195,6 @@ jobs:
                   subprocess.run(["docker", "rm", "-f", cid],
                                  capture_output=True, timeout=20, check=False)
           PY
+
+      - name: Qualify packaged authenticated TLS and shared PostgreSQL quota
+        run: python3 scripts/qualify_packaged_quota.py
