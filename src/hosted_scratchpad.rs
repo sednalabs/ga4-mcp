@@ -295,22 +295,22 @@ impl HostedScratchpadVerifier {
     pub(crate) async fn claim_shard(
         &mut self,
         quota: Arc<crate::distributed_quota::PgQuota>,
-        root: &ScratchpadSessionManager,
+        root: &Arc<ScratchpadSessionManager>,
         index: i32,
     ) -> Result<()> {
         if self.shard.is_some() {
             return Err(anyhow!("scratchpad shard is already configured"));
         }
-        self.shard = Some(
-            crate::distributed_quota::ScratchpadShard::claim(
-                quota,
-                index,
-                root.config().max_sessions,
-                self.max_sessions_per_principal,
-                root.config().session_ttl,
-            )
-            .await?,
-        );
+        let shard = crate::distributed_quota::ScratchpadShard::claim(
+            quota,
+            index,
+            root.config().max_sessions,
+            self.max_sessions_per_principal,
+            root.config().session_ttl,
+        )
+        .await?;
+        start_idle_cleanup(root, &shard.activity);
+        self.shard = Some(shard);
         Ok(())
     }
 
@@ -504,6 +504,44 @@ async fn bounded_json(request: RequestBuilder) -> Result<Value, AnalyticsError> 
     serde_json::from_slice(&bytes).map_err(|_| denied())
 }
 
+// Reuse the toolkit's root-only expiry operation even when no requests arrive.
+// Never wait for or interrupt an active hosted tool. Hold the exclusive guard
+// in the blocking worker itself, so task cancellation cannot race deletion.
+// Weak references avoid retaining the private root or shard after shutdown.
+fn start_idle_cleanup(
+    root: &Arc<ScratchpadSessionManager>,
+    activity: &Arc<tokio::sync::RwLock<()>>,
+) {
+    let period = (root.config().session_ttl / 2)
+        .clamp(Duration::from_millis(50), Duration::from_secs(30));
+    let root = Arc::downgrade(root);
+    let activity = Arc::downgrade(activity);
+    tokio::spawn(async move {
+        loop {
+            tokio::time::sleep(period).await;
+            let (Some(root), Some(activity)) = (root.upgrade(), activity.upgrade()) else {
+                break;
+            };
+            let Ok(guard) = activity.try_write_owned() else {
+                continue;
+            };
+            let result = tokio::task::spawn_blocking(move || {
+                let _guard = guard;
+                root.cleanup_expired()
+            })
+            .await;
+            if !matches!(result, Ok(Ok(_))) {
+                mcp_toolkit_observability::emit_event(
+                    mcp_toolkit_observability::Level::WARN,
+                    "ga4_mcp.scratchpad.idle_cleanup_failed",
+                    &mcp_toolkit_observability::EventContext::new(),
+                    &[],
+                );
+            }
+        }
+    });
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -515,6 +553,46 @@ mod tests {
     }
     use crate::scratchpad::{DuckDbEngine, ScratchpadSessionConfig, SharedScratchpadEngine};
     use serde_json::json;
+
+    #[tokio::test]
+    async fn idle_cleanup_waits_for_active_tool_then_removes_expired_storage() {
+        let engine: SharedScratchpadEngine = Arc::new(DuckDbEngine::new().unwrap());
+        let root = Arc::new(
+            ScratchpadSessionManager::new(
+                engine,
+                ScratchpadSessionConfig::new(Duration::from_millis(100), 3, 4, 100, 128),
+            )
+            .unwrap(),
+        );
+        let activity = Arc::new(tokio::sync::RwLock::new(()));
+        let guard = activity.clone().read_owned().await;
+        let scope = root
+            .for_scope(
+                bound_scope("issuer/idle", "google-idle", "token-idle", &BTreeSet::new())
+                    .unwrap(),
+                1,
+            )
+            .unwrap();
+        drop(scope.open_connection("idle").unwrap());
+        let path = std::fs::read_dir(&root.config().root_dir)
+            .unwrap()
+            .next()
+            .unwrap()
+            .unwrap()
+            .path();
+        start_idle_cleanup(&root, &activity);
+        tokio::time::sleep(Duration::from_millis(250)).await;
+        assert!(path.exists(), "active tool storage must not be swept");
+        drop(guard);
+        tokio::time::timeout(Duration::from_secs(5), async {
+            while path.exists() {
+                tokio::time::sleep(Duration::from_millis(20)).await;
+            }
+        })
+        .await
+        .expect("idle expired storage was not removed");
+        assert!(scope.session_info("idle").is_err());
+    }
 
     #[test]
     fn witness_is_single_use_exact_and_expires() {
@@ -1822,7 +1900,7 @@ mod tests {
                         dispatch_fixture: true,
                     };
                     verifier
-                        .claim_shard(quota.clone(), server.scratchpad_sessions.as_ref(), index)
+                        .claim_shard(quota.clone(), &server.scratchpad_sessions, index)
                         .await
                         .unwrap();
                     server.hosted_scratchpad = Some(Arc::new(verifier));

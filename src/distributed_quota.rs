@@ -216,6 +216,7 @@ pub(crate) struct ScratchpadShard {
     local: i32,
     principal: i32,
     ttl: i32,
+    pub(crate) activity: Arc<tokio::sync::RwLock<()>>,
 }
 
 impl ScratchpadShard {
@@ -256,6 +257,7 @@ impl ScratchpadShard {
             local,
             principal,
             ttl: seconds,
+            activity: Arc::new(tokio::sync::RwLock::new(())),
         }))
     }
 

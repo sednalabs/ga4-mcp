@@ -87,7 +87,7 @@ pub async fn run_http_server(mut server: AnalyticsMcp, mut settings: HttpSetting
                     .ok_or_else(|| anyhow!("hosted scratchpad requires an operator shard index"))?;
                 Arc::get_mut(verifier)
                     .ok_or_else(|| anyhow!("scratchpad verifier already shared"))?
-                    .claim_shard(quota.clone(), server.scratchpad_sessions.as_ref(), index)
+                    .claim_shard(quota.clone(), &server.scratchpad_sessions, index)
                     .await?;
             }
             build_http_router_with_quota(server, &settings, auth_layer, quota)?
