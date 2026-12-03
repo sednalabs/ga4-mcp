@@ -1,9 +1,9 @@
 //! Google-specific authority admission for the toolkit native OIDC browser flow.
 //!
 //! This adapter is deliberately not mounted by the production HTTP runtime.
-//! It admits only GA4 read-only grants and keeps a bounded process-local refresh
-//! provider per grant. Browser and resource routing are composed only by the
-//! contained constructor; durable state and deployment remain activation gates.
+//! It admits only GA4 read-only grants. The contained browser path can qualify
+//! encrypted PostgreSQL refresh custody; local MCP grants and pending browser
+//! state remain process-local. Durable authorization and deployment are gates.
 
 use std::{
     collections::BTreeSet,
@@ -23,6 +23,8 @@ use mcp_toolkit_auth::upstream_oauth::{
     validate_strict_access_token_response,
 };
 
+mod pg_refresh;
+
 const GOOGLE_ISSUER: &str = "https://accounts.google.com";
 const GOOGLE_READ_SCOPE: &str = "https://www.googleapis.com/auth/analytics.readonly";
 const MCP_READ_SCOPE: &str = "ga4:read";
@@ -35,14 +37,20 @@ const MAX_LOCAL_GRANT_TTL: Duration = Duration::from_secs(3600);
 pub struct GoogleNativeLogin {
     client: OAuthClientConfig,
     callback: String,
+    custody: Option<Arc<pg_refresh::PgRefreshStore>>,
 }
 
-/// Process-local authority from one verified Google OIDC exchange.
-/// Never serialized or shared across grants. Initial access tokens are not
-/// reused: the consent step may occur after the provider exchange.
+/// Authority from one verified Google OIDC exchange. Initial access tokens
+/// are never reused; consent may occur after the provider exchange.
+enum ProviderCustody {
+    Local(RefreshTokenProvider),
+    Durable(pg_refresh::PgRefreshGrant),
+}
+
+/// Provider credentials bound to one verified downstream grant.
 pub struct GoogleNativeCredentials {
     subject: String,
-    provider: RefreshTokenProvider,
+    provider: ProviderCustody,
     expires: Instant,
 }
 
@@ -60,11 +68,13 @@ impl GoogleNativeCredentials {
         if Instant::now() >= self.expires {
             return Err(NativeOAuthError::InvalidGrant);
         }
-        let token = self
-            .provider
-            .access_token()
-            .await
-            .map_err(|_| NativeOAuthError::InvalidGrant)?;
+        let token = match &self.provider {
+            ProviderCustody::Local(provider) => provider
+                .access_token()
+                .await
+                .map_err(|_| NativeOAuthError::InvalidGrant)?,
+            ProviderCustody::Durable(grant) => grant.access_token().await?,
+        };
         if Instant::now() >= self.expires {
             return Err(NativeOAuthError::InvalidGrant);
         }
@@ -109,6 +119,7 @@ impl GoogleNativeLogin {
         Ok(Self {
             client,
             callback: callback.to_owned(),
+            custody: None,
         })
     }
 
@@ -123,12 +134,11 @@ impl GoogleNativeLogin {
     }
 }
 
-fn admit_provider_tokens(
-    client: &OAuthClientConfig,
-    subject: String,
+fn admit_provider_authority(
+    subject: &str,
     tokens: OAuthTokenSet,
     exchange_started_at: Option<Instant>,
-) -> Result<GoogleNativeCredentials, NativeOAuthError> {
+) -> Result<(Instant, SecretString), NativeOAuthError> {
     validate_strict_access_token_response(&tokens, &provider_scopes(), MAX_PROVIDER_ACCESS_TTL)
         .map_err(|_| NativeOAuthError::InvalidGrant)?;
     if subject.trim().is_empty() || tokens.refresh_token_expires_in == Some(0) {
@@ -148,6 +158,16 @@ fn admit_provider_tokens(
         .filter(|deadline| *deadline > now)
         .ok_or(NativeOAuthError::InvalidGrant)?;
     let refresh_token = tokens.refresh_token.ok_or(NativeOAuthError::InvalidGrant)?;
+    Ok((expires, refresh_token))
+}
+
+fn admit_provider_tokens(
+    client: &OAuthClientConfig,
+    subject: String,
+    tokens: OAuthTokenSet,
+    exchange_started_at: Option<Instant>,
+) -> Result<GoogleNativeCredentials, NativeOAuthError> {
+    let (expires, refresh_token) = admit_provider_authority(&subject, tokens, exchange_started_at)?;
     // Do not seed the cache with the initial access token. Consent may be
     // delayed, and the original exchange bounds this grant's custody.
     // The toolkit serializes refresh/cache/rotation within this one grant.
@@ -162,7 +182,7 @@ fn admit_provider_tokens(
     }
     Ok(GoogleNativeCredentials {
         subject,
-        provider,
+        provider: ProviderCustody::Local(provider),
         expires,
     })
 }
@@ -204,14 +224,23 @@ impl NativeOidcBrowserLogin<GoogleNativeCredentials> for GoogleNativeLogin {
         {
             return Err(NativeOAuthError::InvalidGrant);
         }
+        let credentials = if let Some(custody) = &self.custody {
+            let (expires, refresh_token) =
+                admit_provider_authority(&subject, tokens, exchange_started_at)?;
+            let grant = custody
+                .admit(&subject, self.client.clone(), refresh_token, expires)
+                .await?;
+            GoogleNativeCredentials {
+                subject,
+                provider: ProviderCustody::Durable(grant),
+                expires,
+            }
+        } else {
+            admit_provider_tokens(&self.client, subject, tokens, exchange_started_at)?
+        };
         Ok(ApprovedOidcLogin {
             approved_scopes: requested_scopes.clone(),
-            credentials: Arc::new(admit_provider_tokens(
-                &self.client,
-                subject,
-                tokens,
-                exchange_started_at,
-            )?),
+            credentials: Arc::new(credentials),
         })
     }
 }
@@ -1137,6 +1166,14 @@ mod tests {
         let client_json = std::str::from_utf8(CLIENT)
             .unwrap()
             .replace(CALLBACK, &format!("{ISSUER}/oauth/provider/callback"));
+        #[cfg(target_os = "linux")]
+        let custody = if signed && std::env::var("GA4_MCP_OAUTH_PG_FIXTURE").as_deref() == Ok("1") {
+            Some(pg_refresh::PgRefreshStore::fixture([7; 32]).await)
+        } else {
+            None
+        };
+        #[cfg(not(target_os = "linux"))]
+        let custody = None;
         let (app, store) = if let Some((origin, _)) = &jwks {
             build_native_browser_read_only_router_with_login(
                 server,
@@ -1145,6 +1182,7 @@ mod tests {
                 GoogleNativeLogin {
                     client: provider_client.clone(),
                     callback: format!("{ISSUER}/oauth/provider/callback"),
+                    custody,
                 },
                 &format!("{origin}/jwks"),
             )
