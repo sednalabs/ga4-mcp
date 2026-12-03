@@ -55,8 +55,17 @@ internal bridge, a synthetic HTTPS JWKS issuer and an isolated PostgreSQL
 cluster. It verifies certificate validation, strict JWT admission, database
 identity, shared quota limits, replacement, missing upstream credentials and
 outage denial. The fixture never accesses Google. It does not qualify native
-OAuth custody, shared scratchpad activation or a production deployment.
-Successful CI is required before acceptance; a source review alone is not
+OAuth custody or a production deployment. A separate hosted scratchpad candidate
+fixture builds an ephemeral image from the checked-out tree with only the
+compile-time activation gate changed in a temporary copy. The ordinary release
+image must reject hosted activation. The candidate runs on an internal Docker
+bridge with synthetic provider HTTPS responses at the fixed Google hostnames
+(mapped only inside the fixture containers), a fixture CA and fresh PostgreSQL.
+It checks real packaged startup, exclusive shard ownership, stable routing,
+cross-tenant data isolation, credential rotation, runtime limit denial,
+replacement, idle expiry and database outage. The candidate is never published;
+passing this test is evidence for review of the separate activation decision,
+not permission to deploy it. Successful CI is required before acceptance; a source review alone is not
 evidence that the image actually builds.
 
 ## Opt-in stateless read-only HTTP
