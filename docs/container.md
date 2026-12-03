@@ -50,9 +50,14 @@ source, manifests, and schemas. It also starts two independent network-isolated,
 non-root stateless HTTP containers, checks readiness and the credential-free
 read-only MCP catalogue, replaces a container and checks the catalogue again,
 and confirms explicitly blank quota configuration fails closed at startup.
-This qualifies the packaged binary and local transport, not a deployed TLS
-or PostgreSQL quota service. Successful CI is required before acceptance; a
-source review alone is not evidence that the image actually builds.
+A separate required fixture starts two release-image replicas on a Docker
+internal bridge, a synthetic HTTPS JWKS issuer and an isolated PostgreSQL
+cluster. It verifies certificate validation, strict JWT admission, database
+identity, shared quota limits, replacement, missing upstream credentials and
+outage denial. The fixture never accesses Google. It does not qualify native
+OAuth custody, shared scratchpad activation or a production deployment.
+Successful CI is required before acceptance; a source review alone is not
+evidence that the image actually builds.
 
 ## Opt-in stateless read-only HTTP
 
