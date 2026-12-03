@@ -143,7 +143,7 @@ CREATE TABLE ga4_mcp_oauth.native_state (
 );
 
 CREATE FUNCTION ga4_mcp_oauth.sample_native_clock() RETURNS bigint
-LANGUAGE plpgsql SECURITY DEFINER SET search_path = pg_catalog AS $
+LANGUAGE plpgsql SECURITY DEFINER SET search_path = pg_catalog AS $native$
 DECLARE
     previous bigint;
     observed bigint;
@@ -161,11 +161,11 @@ BEGIN
     UPDATE ga4_mcp_oauth.native_state SET last_observed_ms = observed WHERE singleton;
     RETURN observed;
 END;
-$;
+$native$;
 
 CREATE FUNCTION ga4_mcp_oauth.load_native_state()
 RETURNS TABLE (state_revision bigint, observed_ms bigint, state_sealed bytea)
-LANGUAGE plpgsql SECURITY DEFINER SET search_path = pg_catalog AS $
+LANGUAGE plpgsql SECURITY DEFINER SET search_path = pg_catalog AS $native$
 DECLARE
     observed bigint;
 BEGIN
@@ -173,14 +173,14 @@ BEGIN
     RETURN QUERY SELECT revision, observed, sealed
         FROM ga4_mcp_oauth.native_state WHERE singleton;
 END;
-$;
+$native$;
 
 -- CAS and provider-row retirement are one transaction. If the snapshot
 -- revision changed, no retired reference is touched. Never return false for
 -- a malformed request or ambiguous write.
 CREATE FUNCTION ga4_mcp_oauth.commit_native_state(
     p_revision bigint, p_sealed bytea, p_ids text[], p_bindings bytea[]
-) RETURNS boolean LANGUAGE plpgsql SECURITY DEFINER SET search_path = pg_catalog AS $
+) RETURNS boolean LANGUAGE plpgsql SECURITY DEFINER SET search_path = pg_catalog AS $native$
 DECLARE
     current_revision bigint;
 BEGIN
@@ -209,7 +209,7 @@ BEGIN
         WHERE g.id = r.id AND g.binding = r.binding;
     RETURN true;
 END;
-$;
+$native$;
 
 REVOKE ALL ON ALL TABLES IN SCHEMA ga4_mcp_oauth FROM PUBLIC, ga4_mcp_oauth_runtime;
 REVOKE ALL ON ALL FUNCTIONS IN SCHEMA ga4_mcp_oauth FROM PUBLIC;
