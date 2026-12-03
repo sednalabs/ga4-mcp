@@ -105,13 +105,19 @@ impl HostedPrincipal {
 pub(crate) struct HostedAuthGuard {
     authenticator: Arc<Authenticator>,
     google_header: String,
+    quota: Option<Arc<crate::distributed_quota::PgQuota>>,
 }
 
 impl HostedAuthGuard {
-    pub(crate) fn new(authenticator: Arc<Authenticator>, google_header: String) -> Self {
+    pub(crate) fn new(
+        authenticator: Arc<Authenticator>,
+        google_header: String,
+        quota: Option<Arc<crate::distributed_quota::PgQuota>>,
+    ) -> Self {
         Self {
             authenticator,
             google_header,
+            quota,
         }
     }
 }
@@ -165,6 +171,13 @@ pub(crate) async fn verify_hosted_mcp_request(
     let Ok(principal) = serde_json::to_string(&(surface.issuer.as_str(), subject)) else {
         return StatusCode::UNAUTHORIZED.into_response();
     };
+    // Consume the single-use authentication witness only once. Both quota
+    // admission and session identity derive from that same verified principal.
+    if let Some(quota) = &state.quota
+        && let Some(denial) = quota.admission_denial(&surface.issuer, subject).await
+    {
+        return denial;
+    }
     request.extensions_mut().insert(HostedPrincipal {
         principal: principal.into(),
         upstream_digest: digest(token.as_bytes()).into(),
@@ -1286,6 +1299,8 @@ mod tests {
             .unwrap();
         fresh_client.install_report_fixture(&provider_url);
         server.client = Arc::new(fresh_client);
+        #[cfg(target_os = "linux")]
+        let hosted_template = server.clone();
         let (fresh_endpoint, fresh_task) = serve_tls(build_app(server)).await;
         for (token, google) in [
             (a.clone(), "fixture-google-a"),
@@ -1738,7 +1753,101 @@ mod tests {
             .unwrap();
             assert_eq!(denied.status(), StatusCode::TOO_MANY_REQUESTS);
 
+            // Scratchpad admission must share the same budget as reporting;
+            // the independent roots must not expose another replica's state.
+            let make_hosted_replica = |quota: Arc<PgQuota>| {
+                let mut server = hosted_template.clone();
+                let build_app_with_quota = &build_app_with_quota;
+                async move {
+                    let engine: SharedScratchpadEngine = Arc::new(DuckDbEngine::new().unwrap());
+                    server.scratchpad_sessions = Arc::new(
+                        ScratchpadSessionManager::new(
+                            engine,
+                            ScratchpadSessionConfig::new(Duration::from_secs(60), 3, 4, 100, 128),
+                        )
+                        .unwrap(),
+                    );
+                    serve_tls(build_app_with_quota(server, Some(quota))).await
+                }
+            };
+            let (hosted_a, hosted_a_task) = make_hosted_replica(quota_a.clone()).await;
+            let (hosted_b, hosted_b_task) = make_hosted_replica(quota_b.clone()).await;
+            let hosted_token = signed_token("quota-a", "analytics:read");
+            quota_a.fixture_start_new_window().await;
+            let denied = call_at(
+                &hosted_a,
+                hosted_token.clone(),
+                "fixture-google-a",
+                "scratchpad_open_session",
+                session.clone(),
+            )
+            .header("x-google-token", "fixture-google-b")
+            .send()
+            .await
+            .unwrap();
+            assert_eq!(denied.status(), StatusCode::UNAUTHORIZED);
+            let opened = payload(call_at(
+                &hosted_a,
+                hosted_token.clone(),
+                "fixture-google-a",
+                "scratchpad_open_session",
+                session.clone(),
+            ))
+            .await;
+            assert_eq!(opened["ok"], true, "{opened}");
+            let wrong_replica = payload(call_at(
+                &hosted_b,
+                hosted_token.clone(),
+                "fixture-google-a",
+                "scratchpad_list_sessions",
+                json!({}),
+            ))
+            .await;
+            assert_eq!(wrong_replica["ok"], true, "{wrong_replica}");
+            assert_eq!(wrong_replica["data"]["returned"], 0);
+            let exhausted = call_at(
+                &hosted_a,
+                hosted_token,
+                "fixture-google-a-rotated",
+                "scratchpad_open_session",
+                session.clone(),
+            )
+            .send()
+            .await
+            .unwrap();
+            assert_eq!(exhausted.status(), StatusCode::TOO_MANY_REQUESTS);
+            let other_principal = payload(call_at(
+                &hosted_b,
+                signed_token("quota-b", "analytics:read"),
+                "fixture-google-b",
+                "scratchpad_open_session",
+                session.clone(),
+            ))
+            .await;
+            assert_eq!(other_principal["ok"], true, "{other_principal}");
+            assert_eq!(
+                quota_call(1, "quota-c", "fixture-google-a")
+                    .send()
+                    .await
+                    .unwrap()
+                    .status(),
+                StatusCode::TOO_MANY_REQUESTS
+            );
+
             quota_b.fixture_disconnect().await;
+            let unavailable = call_at(
+                &hosted_b,
+                signed_token("quota-b", "analytics:read"),
+                "fixture-google-b",
+                "scratchpad_list_sessions",
+                json!({}),
+            )
+            .send()
+            .await
+            .unwrap();
+            assert_eq!(unavailable.status(), StatusCode::SERVICE_UNAVAILABLE);
+            hosted_a_task.abort();
+            hosted_b_task.abort();
             assert_eq!(
                 http.get(health).send().await.unwrap().status(),
                 StatusCode::SERVICE_UNAVAILABLE
