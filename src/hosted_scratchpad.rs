@@ -1617,38 +1617,38 @@ mod tests {
             use crate::distributed_quota::PgQuota;
             let quota_a = PgQuota::fixture().await;
             let quota_b = PgQuota::fixture().await;
-            quota_a.fixture_prepare_window().await;
             let mut quota_replicas = Vec::new();
             let make_replica = |quota: Arc<PgQuota>| {
                 let read_settings = &read_settings;
                 let provider_url = &provider_url;
                 let build_app_with_quota = &build_app_with_quota;
                 async move {
-                let mut client =
-                    crate::ga_client::AnalyticsApiClient::from_settings(&read_settings)
-                        .await
-                        .unwrap();
-                client.install_report_fixture(&provider_url);
-                let engine: SharedScratchpadEngine = Arc::new(DuckDbEngine::new().unwrap());
-                let manager = Arc::new(
-                    ScratchpadSessionManager::new(
-                        engine,
-                        ScratchpadSessionConfig::new(Duration::from_secs(60), 3, 4, 100, 128),
-                    )
-                    .unwrap(),
-                );
-                let server = AnalyticsMcp::new(
-                    Arc::new(client),
-                    manager,
-                    CapabilityProfile::ReadOnly,
-                    UpstreamTokenSource::RequestHeader,
-                    "x-google-token".to_owned(),
-                );
+                    let mut client =
+                        crate::ga_client::AnalyticsApiClient::from_settings(read_settings)
+                            .await
+                            .unwrap();
+                    client.install_report_fixture(provider_url);
+                    let engine: SharedScratchpadEngine = Arc::new(DuckDbEngine::new().unwrap());
+                    let manager = Arc::new(
+                        ScratchpadSessionManager::new(
+                            engine,
+                            ScratchpadSessionConfig::new(Duration::from_secs(60), 3, 4, 100, 128),
+                        )
+                        .unwrap(),
+                    );
+                    let server = AnalyticsMcp::new(
+                        Arc::new(client),
+                        manager,
+                        CapabilityProfile::ReadOnly,
+                        UpstreamTokenSource::RequestHeader,
+                        "x-google-token".to_owned(),
+                    );
                     serve_tls(build_app_with_quota(server, Some(quota))).await
                 }
             };
             quota_replicas.push(make_replica(quota_a.clone()).await);
             quota_replicas.push(make_replica(quota_b.clone()).await);
+            quota_a.fixture_prepare_window().await;
             let quota_call = |index: usize, subject: &str, google: &'static str| {
                 call_at(
                     &quota_replicas[index].0,
@@ -1659,28 +1659,43 @@ mod tests {
                 )
             };
 
+            let (first, second, third) = tokio::join!(
+                quota_call(0, "quota-a", "fixture-google-a").send(),
+                quota_call(1, "quota-a", "fixture-google-a").send(),
+                quota_call(0, "quota-a", "fixture-google-a").send(),
+            );
+            let mut admitted = 0;
+            for result in [first, second, third] {
+                let response = result.unwrap();
+                match response.status() {
+                    StatusCode::OK => {
+                        admitted += 1;
+                        let body: serde_json::Value = response.json().await.unwrap();
+                        assert!(body.to_string().contains("only-a"));
+                    }
+                    StatusCode::TOO_MANY_REQUESTS => {}
+                    status => panic!("unexpected quota status: {status}"),
+                }
+            }
+            assert_eq!(admitted, 2);
             let (first, second) = tokio::join!(
-                payload(quota_call(0, "quota-a", "fixture-google-a")),
-                payload(quota_call(1, "quota-a", "fixture-google-a")),
+                quota_call(0, "quota-b", "fixture-google-b").send(),
+                quota_call(1, "quota-b", "fixture-google-b").send(),
             );
-            assert_eq!(first["ok"], true);
-            assert_eq!(second["ok"], true);
-            let exhausted = quota_call(1, "quota-a", "fixture-google-a")
-                .send()
-                .await
-                .unwrap();
-            assert_eq!(exhausted.status(), StatusCode::TOO_MANY_REQUESTS);
-            let third = payload(quota_call(0, "quota-b", "fixture-google-b")).await;
-            assert_eq!(third["ok"], true);
-            assert!(third["data"].to_string().contains("only-b"));
-            assert_eq!(
-                quota_call(1, "quota-b", "fixture-google-b")
-                    .send()
-                    .await
-                    .unwrap()
-                    .status(),
-                StatusCode::TOO_MANY_REQUESTS
-            );
+            let mut admitted = 0;
+            for result in [first, second] {
+                let response = result.unwrap();
+                match response.status() {
+                    StatusCode::OK => {
+                        admitted += 1;
+                        let body: serde_json::Value = response.json().await.unwrap();
+                        assert!(body.to_string().contains("only-b"));
+                    }
+                    StatusCode::TOO_MANY_REQUESTS => {}
+                    status => panic!("unexpected quota status: {status}"),
+                }
+            }
+            assert_eq!(admitted, 1);
             assert_eq!(report_calls.load(Ordering::SeqCst), 12);
 
             // A separate test process and fresh connection cannot reset the

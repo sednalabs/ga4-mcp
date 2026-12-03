@@ -30,6 +30,13 @@ jobs:
       - name: Compiler version
         run: rustc --version
 
+      - name: Verify locked resolution (print proposed lock diff on failure)
+        run: |
+          if ! cargo metadata --locked --format-version 1 >/dev/null; then
+            cargo metadata --format-version 1 >/dev/null && git diff -- Cargo.lock
+            exit 1
+          fi
+
       - name: Format check
         run: cargo fmt --check
 
@@ -41,16 +48,17 @@ jobs:
           set -euo pipefail
           sudo systemctl start postgresql
           sudo -u postgres psql -v ON_ERROR_STOP=1 <<'SQL'
-          DO $ BEGIN
+          DO $fixture$ BEGIN
               IF NOT EXISTS (SELECT 1 FROM pg_roles WHERE rolname = 'runner') THEN
                   CREATE ROLE runner LOGIN;
               END IF;
-          END $;
+          END $fixture$;
+          ALTER ROLE runner LOGIN NOSUPERUSER NOCREATEDB NOCREATEROLE NOREPLICATION NOBYPASSRLS;
           CREATE ROLE ga4_mcp_quota_runtime NOLOGIN;
           GRANT ga4_mcp_quota_runtime TO runner;
-          GRANT EXECUTE ON FUNCTION pg_catalog.pg_control_system() TO runner;
           CREATE DATABASE ga4_quota_fixture;
           SQL
+          sudo -u postgres psql -v ON_ERROR_STOP=1 -d ga4_quota_fixture -c 'GRANT EXECUTE ON FUNCTION pg_catalog.pg_control_system() TO runner'
           sudo -u postgres psql -v ON_ERROR_STOP=1 -d ga4_quota_fixture -f deploy/postgres/ga4-read-quota.sql
           sudo -u postgres psql -v ON_ERROR_STOP=1 -d ga4_quota_fixture \
             -c 'INSERT INTO ga4_mcp_quota.policy (max_global, max_per_principal) VALUES (3, 2)'
@@ -61,7 +69,10 @@ jobs:
       - name: Qualify shared quota through independent TLS routers and process
         env:
           GA4_MCP_QUOTA_PG_FIXTURE: "1"
-        run: cargo test --locked --lib hosted_scratchpad::tests::actual_tls_dispatch_isolates_verified_principals_and_rejects_limit_changes -- --exact
+        run: |
+          set -euo pipefail
+          cargo test --locked --lib hosted_scratchpad::tests::actual_tls_dispatch_isolates_verified_principals_and_rejects_limit_changes -- --exact | tee quota-fixture.log
+          grep -F '1 passed; 0 failed' quota-fixture.log
 
       - name: Print tool inventory
         run: |

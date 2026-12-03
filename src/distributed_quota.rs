@@ -47,7 +47,9 @@ impl PgQuota {
             (Some(dsn), Some(cluster), Some(database)) => Ok(Some(
                 Self::connect(&dsn, cluster, database, PgInsecureTlsPolicy::DisallowAll).await?,
             )),
-            _ => Err(anyhow!("distributed quota requires DSN, cluster ID and database")),
+            _ => Err(anyhow!(
+                "distributed quota requires DSN, cluster ID and database"
+            )),
         }
     }
 
@@ -66,6 +68,10 @@ impl PgQuota {
                 .connect_with_policy(policy)
                 .await
                 .map_err(|_| anyhow!("distributed quota database unavailable"))?;
+            client
+                .batch_execute("SET statement_timeout = '2500ms'; SET lock_timeout = '2000ms'")
+                .await
+                .map_err(|_| anyhow!("distributed quota session configuration failed"))?;
             verify_postgres_identity(&client, &expected)
                 .await
                 .map_err(|_| anyhow!("distributed quota target identity verification failed"))?;
