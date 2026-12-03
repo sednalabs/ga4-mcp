@@ -45,8 +45,14 @@ Do not bake user-level Google ADC files into a distributable image.
 
 The focused `container-smoke` GitHub workflow checks build, presence of
 both binaries, non-root runtime, and unauthenticated tool enumeration on the
-exact PR candidate. Successful CI is required before acceptance; a source
-review alone is not evidence that the image actually builds.
+exact PR candidate and main push for every image input change, including Rust
+source, manifests, and schemas. It also starts two independent network-isolated,
+non-root stateless HTTP containers, checks readiness and the credential-free
+read-only MCP catalogue, replaces a container and checks the catalogue again,
+and confirms explicitly blank quota configuration fails closed at startup.
+This qualifies the packaged binary and local transport, not a deployed TLS
+or PostgreSQL quota service. Successful CI is required before acceptance; a
+source review alone is not evidence that the image actually builds.
 
 ## Opt-in stateless read-only HTTP
 

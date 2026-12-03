@@ -4,7 +4,26 @@ on:
   pull_request:
     paths:
       - Dockerfile
+      - Cargo.toml
+      - Cargo.lock
+      - README.md
+      - LICENSE
+      - 'src/**'
+      - 'spec/**'
       - .dockerignore
+      - docs/container.md
+      - .github/workflows/container-smoke.yml
+  push:
+    branches: [main]
+    paths:
+      - Dockerfile
+      - .dockerignore
+      - Cargo.toml
+      - Cargo.lock
+      - README.md
+      - LICENSE
+      - 'src/**'
+      - 'spec/**'
       - docs/container.md
       - .github/workflows/container-smoke.yml
   workflow_dispatch:
@@ -19,6 +38,8 @@ jobs:
     steps:
       - name: Checkout candidate
         uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
+        with:
+          persist-credentials: false
 
       - name: Build release image
         run: docker build --pull --progress=plain -t ga4-mcp:container-ci .
@@ -34,7 +55,7 @@ jobs:
 
       - name: Verify read-only tool enumeration without credentials
         run: |
-          docker run --rm --read-only --cap-drop=ALL \
+          docker run --rm --network none --read-only --cap-drop=ALL \
             --security-opt=no-new-privileges \
             --tmpfs /tmp:rw,nosuid,nodev,size=64m \
             -e GOOGLE_ANALYTICS_MCP_UPSTREAM_TOKEN_SOURCE=request_header \
@@ -45,4 +66,128 @@ jobs:
               tools = json.load(stream)
           assert isinstance(tools, list) and "run_report" in tools, tools
           print(f"Validated {len(tools)} GA4 MCP tool names")
+          PY
+
+      - name: Qualify isolated stateless HTTP containers and startup denial
+        run: |
+          python3 - <<'PY'
+          import http.client
+          import io
+          import json
+          import subprocess
+          import time
+          
+          image = "ga4-mcp:container-ci"
+          containers = []
+          options = [
+              "--network", "none", "--read-only", "--cap-drop=ALL",
+              "--security-opt=no-new-privileges",
+              "--tmpfs", "/tmp:rw,nosuid,nodev,size=64m",
+              "-e", "GOOGLE_ANALYTICS_MCP_UPSTREAM_TOKEN_SOURCE=request_header",
+              "-e", "GOOGLE_ANALYTICS_MCP_CAPABILITY_PROFILE=read_only",
+              "-e", "GA4_MCP_STATELESS_HTTP=1",
+              "-e", "GA4_MCP_BIND_ADDR=127.0.0.1:9420",
+              "--entrypoint", "/usr/local/bin/ga4-mcp-http",
+          ]
+          
+          def docker(*args, **kwargs):
+              return subprocess.run(["docker", *args], check=True,
+                                    capture_output=True, timeout=20, **kwargs).stdout
+          
+          def start(*extra):
+              cid = docker("run", "-d", *options, *extra, image).decode().strip()
+              containers.append(cid)
+              return cid
+          
+          class Reply:
+              def __init__(self, wire):
+                  self.wire = wire
+              def makefile(self, *args, **kwargs):
+                  return io.BytesIO(self.wire)
+          
+          def request(cid, path, method="GET", body=None):
+              data = json.dumps(body).encode() if body is not None else b""
+              headers = [
+                  f"{method} {path} HTTP/1.1",
+                  "Host: 127.0.0.1:9420",
+                  "Connection: close",
+                  "Accept: application/json, text/event-stream",
+                  "Content-Type: application/json",
+                  f"Content-Length: {len(data)}",
+              ]
+              if body is not None:
+                  headers.extend([
+                      "MCP-Protocol-Version: 2026-07-28",
+                      f"MCP-Method: {body['method']}",
+                  ])
+              wire = ("\r\n".join(headers) + "\r\n\r\n").encode() + data
+              # The image has no HTTP client dependency. Bash opens only its
+              # own isolated loopback socket; request bytes are passed as stdin.
+              response = docker("exec", "-i", cid, "/bin/bash", "-ec",
+                                "exec 3<>/dev/tcp/127.0.0.1/9420; cat >&3; cat <&3",
+                                input=wire)
+              parsed = http.client.HTTPResponse(Reply(response))
+              parsed.begin()
+              return parsed.status, parsed.headers, json.loads(parsed.read())
+          
+          def ready(cid):
+              for _ in range(30):
+                  try:
+                      status, _, payload = request(cid, "/health")
+                  except (subprocess.CalledProcessError, OSError, http.client.HTTPException):
+                      time.sleep(1)
+                      continue
+                  assert status == 200, status
+                  assert payload["status"] == "ok"
+                  assert payload["stateless_http"] is True
+                  assert payload["auth_enabled"] is False
+                  return
+              raise AssertionError("isolated HTTP binary did not become ready")
+          
+          def catalogue(cid):
+              status, headers, payload = request(cid, "/mcp", "POST", {
+                  "jsonrpc": "2.0", "id": 1, "method": "tools/list",
+                  "params": {"_meta": {
+                      "io.modelcontextprotocol/protocolVersion": "2026-07-28",
+                      "io.modelcontextprotocol/clientInfo": {
+                          "name": "container-fixture", "version": "1"},
+                      "io.modelcontextprotocol/clientCapabilities": {},
+                  }},
+              })
+              assert status == 200, status
+              assert headers.get("Mcp-Session-Id") is None
+              assert "error" not in payload, payload
+              names = {tool["name"] for tool in payload["result"]["tools"]}
+              assert "run_report" in names
+              assert not names.intersection({
+                  "create_key_event", "create_custom_dimension",
+                  "create_reporting_data_annotation",
+              }), names
+              return names
+          
+          try:
+              a, b = start(), start()
+              ready(a)
+              ready(b)
+              expected = catalogue(a)
+              assert catalogue(b) == expected
+              docker("rm", "-f", a)
+              containers.remove(a)
+              c = start()
+              ready(c)
+              assert catalogue(c) == expected
+              # Explicitly blank configuration must never silently disable a
+              # requested quota profile and start serving without enforcement.
+              denied = start("-e", "GA4_MCP_QUOTA_DSN=")
+              assert docker("wait", denied).decode().strip() == "1"
+              assert b"invalid distributed quota configuration: GA4_MCP_QUOTA_DSN" in (
+                  subprocess.run(["docker", "logs", denied], check=True,
+                                 capture_output=True, timeout=20).stderr
+              )
+              print(f"Qualified {len(expected)} read-only tools on two isolated "
+                    "HTTP containers, replacement, and fail-closed startup")
+          finally:
+              for cid in containers:
+                  subprocess.run(["docker", "rm", "-f", cid],
+                                 capture_output=True, timeout=20, check=False)
           PY
