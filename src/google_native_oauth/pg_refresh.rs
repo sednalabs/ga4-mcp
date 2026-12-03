@@ -213,10 +213,7 @@ impl PgRefreshStore {
     }
 }
 
-fn grant_binding(
-    subject: &str,
-    client: &OAuthClientConfig,
-) -> Result<[u8; 32], NativeOAuthError> {
+fn grant_binding(subject: &str, client: &OAuthClientConfig) -> Result<[u8; 32], NativeOAuthError> {
     let identity = serde_json::to_vec(&(
         "ga4-google-refresh-v1",
         GOOGLE_ISSUER,

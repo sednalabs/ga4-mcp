@@ -285,9 +285,15 @@ fn build_native_browser_read_only_router_with_login(
     axum::Router,
     Arc<mcp_toolkit_auth::native_oauth::NativeOAuthStore<GoogleNativeCredentials>>,
 )> {
-    let store = Arc::new(mcp_toolkit_auth::native_oauth::NativeOAuthStore::new(config)?);
+    let store = Arc::new(mcp_toolkit_auth::native_oauth::NativeOAuthStore::new(
+        config,
+    )?);
     let router = build_native_browser_read_only_router_with_backend(
-        server, settings, store.clone(), login, jwks_uri,
+        server,
+        settings,
+        store.clone(),
+        login,
+        jwks_uri,
     )?;
     Ok((router, store))
 }
@@ -305,8 +311,8 @@ fn build_native_browser_read_only_router_with_backend(
     use mcp_toolkit_auth::{
         AuthConfig, AuthMode, Authenticator,
         native_oauth::endpoints::{
-            browser::oidc_browser_consent_router_with_backend,
-            discovery_router_with_backend, token_router_with_backend,
+            browser::oidc_browser_consent_router_with_backend, discovery_router_with_backend,
+            token_router_with_backend,
         },
         surface::{AuthSurfaceConfig, AuthSurfaceLayer, IssuerEntry},
         upstream_oauth::pending_store::{PendingOAuthLimits, PendingOAuthStore},
