@@ -1936,8 +1936,7 @@ mod tests {
             // loses the lock. A fresh private root cannot inherit old sessions.
             let replacement_quota = PgQuota::fixture().await;
             replacement_quota.fixture_start_new_window().await;
-            let (replacement, replacement_task) =
-                make_hosted_replica(replacement_quota, 0).await;
+            let (replacement, replacement_task) = make_hosted_replica(replacement_quota, 0).await;
             let inventory = payload(call_at(
                 &replacement,
                 signed_token("quota-b", "analytics:read"),
