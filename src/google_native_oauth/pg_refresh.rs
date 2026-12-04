@@ -25,6 +25,8 @@ use std::{
 use tokio::sync::Semaphore;
 use tokio_postgres::Client;
 
+mod state;
+
 const QUERY_TIMEOUT: Duration = Duration::from_secs(3);
 const EXCHANGE_TIMEOUT: Duration = Duration::from_secs(15);
 const MAX_SECRET_BYTES: usize = 16_384;
@@ -168,15 +170,7 @@ impl PgRefreshStore {
     ) -> Result<PgRefreshGrant, NativeOAuthError> {
         let _permit = self.inflight.try_acquire().map_err(unavailable)?;
         let id = uuid::Uuid::new_v4().to_string();
-        let identity = serde_json::to_vec(&(
-            "ga4-google-refresh-v1",
-            GOOGLE_ISSUER,
-            client.client_id(),
-            subject,
-            provider_scopes(),
-        ))
-        .map_err(unavailable)?;
-        let binding: [u8; 32] = Sha256::digest(identity).into();
+        let binding = grant_binding(subject, &client)?;
         let sealed = seal(&self.key, &id, &binding, 0, &secret)?;
         let sample: i64 = tokio::time::timeout(
             QUERY_TIMEOUT,
@@ -219,7 +213,24 @@ impl PgRefreshStore {
     }
 }
 
+fn grant_binding(subject: &str, client: &OAuthClientConfig) -> Result<[u8; 32], NativeOAuthError> {
+    let identity = serde_json::to_vec(&(
+        "ga4-google-refresh-v1",
+        GOOGLE_ISSUER,
+        client.client_id(),
+        subject,
+        provider_scopes(),
+    ))
+    .map_err(unavailable)?;
+    Ok(Sha256::digest(identity).into())
+}
+
 impl PgRefreshGrant {
+    // Stable immutable handle identity, not process-local Arc identity.
+    pub(super) fn same_grant(&self, other: &Self) -> bool {
+        self.id == other.id && self.binding == other.binding
+    }
+
     async fn claim(&self) -> Result<Lease, NativeOAuthError> {
         let row = tokio::time::timeout(
             QUERY_TIMEOUT,

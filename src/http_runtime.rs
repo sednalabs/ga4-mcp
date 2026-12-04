@@ -225,9 +225,9 @@ pub(crate) fn build_native_read_only_router_with_routes(
     settings: &HttpSettings,
     auth_layer: (AuthSurfaceLayer, Arc<Authenticator>),
     store: Arc<
-        mcp_toolkit_auth::native_oauth::NativeOAuthStore<
-            crate::google_native_oauth::GoogleNativeCredentials,
-        >,
+        dyn mcp_toolkit_auth::native_oauth::NativeOAuthBackend<
+                crate::google_native_oauth::GoogleNativeCredentials,
+            >,
     >,
     native_routes: Option<Router>,
 ) -> Result<Router> {

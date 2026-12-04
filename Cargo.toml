@@ -17,14 +17,14 @@ clap = { version = "4.5.60", features = ["derive", "env"] }
 duckdb = { version = "~1.10506.1", default-features = false, features = ["bundled"] }
 google-cloud-auth = { version = "=1.19.0", default-features = false }
 ipnet = "2.11.0"
-mcp-toolkit-http = { git = "https://github.com/sednalabs/mcp-toolkit-rs", rev = "953236452a13109ba32d66c492b7acbc2396b3da", package = "mcp-toolkit-http", features = ["session"] }
-mcp-toolkit-core = { git = "https://github.com/sednalabs/mcp-toolkit-rs", rev = "953236452a13109ba32d66c492b7acbc2396b3da", package = "mcp-toolkit-core" }
-mcp-toolkit-auth = { git = "https://github.com/sednalabs/mcp-toolkit-rs", rev = "953236452a13109ba32d66c492b7acbc2396b3da", package = "mcp-toolkit-auth" }
-mcp-toolkit-observability = { git = "https://github.com/sednalabs/mcp-toolkit-rs", rev = "953236452a13109ba32d66c492b7acbc2396b3da", package = "mcp-toolkit-observability", features = ["tracing-bridge"] }
-mcp-toolkit-policy-core = { git = "https://github.com/sednalabs/mcp-toolkit-rs", rev = "953236452a13109ba32d66c492b7acbc2396b3da", package = "mcp-toolkit-policy-core" }
-mcp-toolkit-policy-runtime = { git = "https://github.com/sednalabs/mcp-toolkit-rs", rev = "953236452a13109ba32d66c492b7acbc2396b3da", package = "mcp-toolkit-policy-runtime" }
-mcp-toolkit-postgres = { git = "https://github.com/sednalabs/mcp-toolkit-rs", rev = "953236452a13109ba32d66c492b7acbc2396b3da", package = "mcp-toolkit-postgres" }
-mcp-toolkit-scratchpad = { git = "https://github.com/sednalabs/mcp-toolkit-rs", rev = "953236452a13109ba32d66c492b7acbc2396b3da", package = "mcp-toolkit-scratchpad", features = ["tokio"] }
+mcp-toolkit-http = { git = "https://github.com/sednalabs/mcp-toolkit-rs", rev = "0cac069c257d790dc6308b9965d1f2d349a60bf8", package = "mcp-toolkit-http", features = ["session"] }
+mcp-toolkit-core = { git = "https://github.com/sednalabs/mcp-toolkit-rs", rev = "0cac069c257d790dc6308b9965d1f2d349a60bf8", package = "mcp-toolkit-core" }
+mcp-toolkit-auth = { git = "https://github.com/sednalabs/mcp-toolkit-rs", rev = "0cac069c257d790dc6308b9965d1f2d349a60bf8", package = "mcp-toolkit-auth" }
+mcp-toolkit-observability = { git = "https://github.com/sednalabs/mcp-toolkit-rs", rev = "0cac069c257d790dc6308b9965d1f2d349a60bf8", package = "mcp-toolkit-observability", features = ["tracing-bridge"] }
+mcp-toolkit-policy-core = { git = "https://github.com/sednalabs/mcp-toolkit-rs", rev = "0cac069c257d790dc6308b9965d1f2d349a60bf8", package = "mcp-toolkit-policy-core" }
+mcp-toolkit-policy-runtime = { git = "https://github.com/sednalabs/mcp-toolkit-rs", rev = "0cac069c257d790dc6308b9965d1f2d349a60bf8", package = "mcp-toolkit-policy-runtime" }
+mcp-toolkit-postgres = { git = "https://github.com/sednalabs/mcp-toolkit-rs", rev = "0cac069c257d790dc6308b9965d1f2d349a60bf8", package = "mcp-toolkit-postgres" }
+mcp-toolkit-scratchpad = { git = "https://github.com/sednalabs/mcp-toolkit-rs", rev = "0cac069c257d790dc6308b9965d1f2d349a60bf8", package = "mcp-toolkit-scratchpad", features = ["tokio"] }
 reqwest = { version = "0.13.5", default-features = false, features = ["json", "form", "http2", "query", "rustls", "stream"] }
 ring = "=0.17.14"
 rmcp = { version = "=3.9.0", features = ["server", "macros", "schemars", "transport-io", "transport-streamable-http-server", "transport-streamable-http-server-session", "elicitation"] }
@@ -44,7 +44,7 @@ uuid = { version = "1.29.3", features = ["v4"] }
 [dev-dependencies]
 rmcp = { version = "=3.9.0", features = ["client", "transport-streamable-http-client-reqwest"] }
 jsonwebtoken = { version = "=11.1.0", features = ["aws_lc_rs"] }
-mcp-toolkit-testing = { git = "https://github.com/sednalabs/mcp-toolkit-rs", rev = "953236452a13109ba32d66c492b7acbc2396b3da", package = "mcp-toolkit-testing" }
+mcp-toolkit-testing = { git = "https://github.com/sednalabs/mcp-toolkit-rs", rev = "0cac069c257d790dc6308b9965d1f2d349a60bf8", package = "mcp-toolkit-testing" }
 
 # Match the toolkit's immutable reviewed RMCP patch; Cargo does not inherit
 # dependency-workspace patch tables into the consumer's root manifest.
