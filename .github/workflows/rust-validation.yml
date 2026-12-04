@@ -67,8 +67,9 @@ jobs:
           sudo -u postgres psql -v ON_ERROR_STOP=1 -d ga4_quota_fixture \
             -c 'INSERT INTO ga4_mcp_quota.scratchpad_policy (shards, max_global, max_per_principal, ttl_seconds) VALUES (2, 6, 1, 60)'
           sudo -u postgres psql -v ON_ERROR_STOP=1 -d ga4_quota_fixture -f deploy/postgres/ga4-native-oauth-custody.sql
+          sudo -u postgres psql -v ON_ERROR_STOP=1 -d ga4_quota_fixture -f deploy/postgres/ga4-native-oauth-browser-custody.sql
           sudo -u postgres psql -v ON_ERROR_STOP=1 -d ga4_quota_fixture \
-            -c 'INSERT INTO ga4_mcp_oauth.policy (max_grants) VALUES (16); INSERT INTO ga4_mcp_oauth.native_state DEFAULT VALUES'
+            -c 'INSERT INTO ga4_mcp_oauth.policy (max_grants) VALUES (16); INSERT INTO ga4_mcp_oauth.native_state DEFAULT VALUES; INSERT INTO ga4_mcp_oauth.browser_state DEFAULT VALUES'
           cluster_id="$(sudo -u postgres psql -At -c 'SELECT system_identifier FROM pg_control_system()')"
           [[ "$cluster_id" =~ ^[0-9]+$ ]]
           echo "GA4_MCP_QUOTA_FIXTURE_CLUSTER_ID=$cluster_id" >> "$GITHUB_ENV"
@@ -90,6 +91,10 @@ jobs:
           grep -F '1 passed; 0 failed' oauth-pg.log
           cargo test --locked --lib google_native_oauth::tests::signed_google_callback -- --exact | tee oauth-browser-pg.log
           grep -F '1 passed; 0 failed' oauth-browser-pg.log
+          # The following fixture uses a distinct native policy and starts
+          # from a clean operator-owned row. This is the isolated CI database.
+          sudo -u postgres psql -v ON_ERROR_STOP=1 -d ga4_quota_fixture \
+            -c 'TRUNCATE ga4_mcp_oauth.refresh_grant, ga4_mcp_oauth.native_state, ga4_mcp_oauth.browser_state; INSERT INTO ga4_mcp_oauth.native_state DEFAULT VALUES; INSERT INTO ga4_mcp_oauth.browser_state DEFAULT VALUES'
           cargo test --locked --lib google_native_oauth::pg_refresh::state::tests::independent_native_state_connections_and_atomic_retirement -- --exact --ignored | tee oauth-native-state-pg.log
           grep -F '1 passed; 0 failed' oauth-native-state-pg.log
 
