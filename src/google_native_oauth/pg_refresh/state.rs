@@ -19,6 +19,7 @@ pub(super) struct PgNativeStateRepository {
     refresh: Arc<PgRefreshStore>,
     key: LessSafeKey,
     namespace: String,
+    browser: bool,
 }
 
 pub(super) struct PgNativeCredentialCodec {
@@ -41,11 +42,26 @@ impl PgNativeStateRepository {
             refresh,
             key: LessSafeKey::new(UnboundKey::new(&AES_256_GCM, key).map_err(unavailable)?),
             namespace,
+            browser: false,
         })
     }
 
+    pub(super) fn new_browser(
+        refresh: Arc<PgRefreshStore>,
+        key: &[u8; 32],
+        namespace: String,
+    ) -> Result<Self, NativeOAuthError> {
+        let mut repository = Self::new(refresh, key, namespace)?;
+        repository.browser = true;
+        Ok(repository)
+    }
+
     fn associated_data(&self, revision: u64) -> Vec<u8> {
-        let mut data = b"ga4-native-oauth-state-v1\0".to_vec();
+        let mut data = if self.browser {
+            b"ga4-native-oauth-browser-v1\0".to_vec()
+        } else {
+            b"ga4-native-oauth-state-v1\0".to_vec()
+        };
         data.extend_from_slice(&(self.namespace.len() as u64).to_be_bytes());
         data.extend_from_slice(self.namespace.as_bytes());
         data.extend_from_slice(&revision.to_be_bytes());
@@ -104,11 +120,14 @@ fn parse_reference(reference: &[u8]) -> Result<(String, [u8; 32]), NativeOAuthEr
 impl NativeStateRepository for PgNativeStateRepository {
     async fn load(&self) -> Result<NativeStateRevision, NativeOAuthError> {
         let _permit = self.refresh.inflight.try_acquire().map_err(unavailable)?;
+        let query = if self.browser {
+            "SELECT * FROM ga4_mcp_oauth.load_browser_state()"
+        } else {
+            "SELECT * FROM ga4_mcp_oauth.load_native_state()"
+        };
         let row = tokio::time::timeout(
             QUERY_TIMEOUT,
-            self.refresh
-                .client
-                .query_one("SELECT * FROM ga4_mcp_oauth.load_native_state()", &[]),
+            self.refresh.client.query_one(query, &[]),
         )
         .await
         .map_err(unavailable)?
@@ -143,6 +162,23 @@ impl NativeStateRepository for PgNativeStateRepository {
             .checked_add(1)
             .ok_or(NativeOAuthError::Unavailable)?;
         let sealed = self.seal(next, payload)?;
+        if self.browser {
+            if !retired.is_empty() {
+                return Err(NativeOAuthError::InvalidConfiguration);
+            }
+            return tokio::time::timeout(
+                QUERY_TIMEOUT,
+                self.refresh.client.query_one(
+                    "SELECT ga4_mcp_oauth.commit_browser_state($1, $2)",
+                    &[&expected, &sealed],
+                ),
+            )
+            .await
+            .map_err(unavailable)?
+            .map_err(unavailable)?
+            .try_get(0)
+            .map_err(unavailable);
+        }
         let mut ids = Vec::with_capacity(retired.len());
         let mut bindings = Vec::with_capacity(retired.len());
         for reference in retired {

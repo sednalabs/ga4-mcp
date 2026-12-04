@@ -1,9 +1,9 @@
 //! Google-specific authority admission for the toolkit native OIDC browser flow.
 //!
 //! This adapter is deliberately not mounted by the production HTTP runtime.
-//! It admits only GA4 read-only grants. The contained browser path can qualify
-//! encrypted PostgreSQL refresh custody; local MCP grants and pending browser
-//! state remain process-local. Durable authorization and deployment are gates.
+//! It admits only GA4 read-only grants. A contained durable constructor uses
+//! separate encrypted PostgreSQL snapshots for native grants and browser custody.
+//! Production activation and deployment qualification remain separate gates.
 
 use std::{
     collections::BTreeSet,
@@ -14,6 +14,7 @@ use std::{
 use mcp_toolkit_auth::VerifiedOidcExchange;
 use mcp_toolkit_auth::native_oauth::{
     NativeOAuthBackend, NativeOAuthError,
+    durable::NativeStateRepository,
     endpoints::browser::{ApprovedOidcLogin, NativeOidcBrowserLogin},
 };
 use mcp_toolkit_auth::upstream_oauth::{
@@ -273,8 +274,68 @@ pub fn build_native_browser_read_only_router(
     )
 }
 
-// Private assembly boundary. Production callers can only use the pinned
-// Google constructor above; the offline fixture supplies loopback endpoints.
+/// Operator-supplied custody keys for the contained native OAuth constructor.
+/// Generate independent random keys; never log them. This type deliberately
+/// has no Debug or Serialize implementation and no default.
+/// The production HTTP startup path does not mount this constructor.
+pub struct NativeCustodyKeys<'a> {
+    pub refresh: &'a [u8; 32],
+    pub authorization: &'a [u8; 32],
+    pub browser: &'a [u8; 32],
+}
+
+/// Assemble native read-only OAuth with shared encrypted grant and browser
+/// custody. Each replica must use the same verified PostgreSQL deployment
+/// and operator keys. There is no process-local fallback on failure.
+///
+/// # Errors
+/// Rejects invalid keys, non-verified transport, wrong database identity,
+/// non-read-only OAuth configuration, or invalid Google client settings.
+pub async fn build_durable_native_browser_read_only_router(
+    server: crate::server::AnalyticsMcp,
+    settings: &crate::http_config::HttpSettings,
+    config: mcp_toolkit_auth::native_oauth::NativeOAuthConfig,
+    client_json: &[u8],
+    database: &mcp_toolkit_postgres::PgConnectionConfig,
+    expected: &mcp_toolkit_postgres::PgIdentityExpectation,
+    keys: NativeCustodyKeys<'_>,
+) -> anyhow::Result<axum::Router> {
+    if *keys.refresh == [0; 32]
+        || keys.refresh == keys.authorization
+        || keys.refresh == keys.browser
+    {
+        return Err(NativeOAuthError::InvalidConfiguration.into());
+    }
+    let callback = reqwest::Url::parse(&config.issuer)?.join("/oauth/provider/callback")?;
+    let mut login = GoogleNativeLogin::from_client_json(client_json, callback.as_str())?;
+    let custody = pg_refresh::PgRefreshStore::connect_verified(database, expected, keys.refresh)
+        .await?;
+    let namespace = serde_json::to_string(&(
+        "ga4/native-oauth",
+        expected.environment(),
+        expected.deployment(),
+        expected.cluster_system_identifier(),
+        expected.database(),
+    ))?;
+    let (backend, browser) = custody.durable_backends(
+        config,
+        login.client.clone(),
+        keys.authorization,
+        keys.browser,
+        namespace,
+    )?;
+    login.custody = Some(custody);
+    build_native_browser_read_only_router_with_backend(
+        server,
+        settings,
+        backend,
+        login,
+        "https://www.googleapis.com/oauth2/v3/certs",
+        Some(browser),
+    )
+}
+
+// Private assembly boundary; the offline fixture supplies loopback endpoints.
 fn build_native_browser_read_only_router_with_login(
     server: crate::server::AnalyticsMcp,
     settings: &crate::http_config::HttpSettings,
@@ -294,25 +355,29 @@ fn build_native_browser_read_only_router_with_login(
         store.clone(),
         login,
         jwks_uri,
+        None,
     )?;
     Ok((router, store))
 }
 
 // Contained shared backend assembly. The same authority serves every route;
-// production startup remains gated. Browser PKCE and consent still require
-// affinity until their separate durable stores are implemented.
+// production startup remains gated.
 fn build_native_browser_read_only_router_with_backend(
     server: crate::server::AnalyticsMcp,
     settings: &crate::http_config::HttpSettings,
     store: Arc<dyn NativeOAuthBackend<GoogleNativeCredentials>>,
     login: GoogleNativeLogin,
     jwks_uri: &str,
+    browser_repository: Option<Arc<dyn NativeStateRepository>>,
 ) -> anyhow::Result<axum::Router> {
     use mcp_toolkit_auth::{
         AuthConfig, AuthMode, Authenticator,
         native_oauth::endpoints::{
-            browser::oidc_browser_consent_router_with_backend, discovery_router_with_backend,
-            token_router_with_backend,
+            browser::{
+                DurableBrowserStorage, oidc_browser_consent_router_with_backend,
+                oidc_browser_consent_router_with_durable_storage,
+            },
+            discovery_router_with_backend, token_router_with_backend,
         },
         surface::{AuthSurfaceConfig, AuthSurfaceLayer, IssuerEntry},
         upstream_oauth::pending_store::{PendingOAuthLimits, PendingOAuthStore},
@@ -365,21 +430,34 @@ fn build_native_browser_read_only_router_with_backend(
         return Err(anyhow::anyhow!("native OAuth callback mismatch"));
     }
     let login = Arc::new(login);
-    let pending = Arc::new(PendingOAuthStore::new(PendingOAuthLimits {
-        max_pending: config.limits.max_pending,
-        max_pending_per_principal: 1,
-        max_lifetime: config.limits.pending_ttl.min(Duration::from_secs(300)),
-        max_authorization_url_bytes: 16_384,
-    })?);
-    let browser = oidc_browser_consent_router_with_backend(
-        store.clone(),
-        pending,
-        login.clone(),
-        login.authorization_endpoint(),
-        GOOGLE_ISSUER,
-        login.client_id(),
-        jwks_uri,
-    )?;
+    let browser = if let Some(repository) = browser_repository {
+        oidc_browser_consent_router_with_durable_storage(
+            store.clone(),
+            DurableBrowserStorage {
+                repository,
+                provider_client: login.client.clone(),
+            },
+            login.clone(),
+            GOOGLE_ISSUER,
+            jwks_uri,
+        )?
+    } else {
+        let pending = Arc::new(PendingOAuthStore::new(PendingOAuthLimits {
+            max_pending: config.limits.max_pending,
+            max_pending_per_principal: 1,
+            max_lifetime: config.limits.pending_ttl.min(Duration::from_secs(300)),
+            max_authorization_url_bytes: 16_384,
+        })?);
+        oidc_browser_consent_router_with_backend(
+            store.clone(),
+            pending,
+            login.clone(),
+            login.authorization_endpoint(),
+            GOOGLE_ISSUER,
+            login.client_id(),
+            jwks_uri,
+        )?
+    };
     let routes = browser
         .merge(token_router_with_backend(store.clone()))
         .merge(discovery_router_with_backend(store.as_ref())?);
@@ -1157,23 +1235,26 @@ mod tests {
             print_tool_schema: false,
             command: None,
         };
-        let mut client = AnalyticsApiClient::from_settings(&settings).await.unwrap();
-        client.install_report_fixture(&provider_url);
-        let engine: SharedScratchpadEngine = Arc::new(DuckDbEngine::new().unwrap());
-        let root = Arc::new(
-            ScratchpadSessionManager::new(
-                engine,
-                ScratchpadSessionConfig::new(Duration::from_secs(60), 3, 4, 100, 128),
+        let make_server = || async {
+            let mut client = AnalyticsApiClient::from_settings(&settings).await.unwrap();
+            client.install_report_fixture(&provider_url);
+            let engine: SharedScratchpadEngine = Arc::new(DuckDbEngine::new().unwrap());
+            let root = Arc::new(
+                ScratchpadSessionManager::new(
+                    engine,
+                    ScratchpadSessionConfig::new(Duration::from_secs(60), 3, 4, 100, 128),
+                )
+                .unwrap(),
+            );
+            AnalyticsMcp::new(
+                Arc::new(client),
+                root,
+                CapabilityProfile::ReadOnly,
+                UpstreamTokenSource::RequestHeader,
+                NATIVE_GOOGLE_HEADER.to_owned(),
             )
-            .unwrap(),
-        );
-        let server = AnalyticsMcp::new(
-            Arc::new(client),
-            root,
-            CapabilityProfile::ReadOnly,
-            UpstreamTokenSource::RequestHeader,
-            NATIVE_GOOGLE_HEADER.to_owned(),
-        );
+        };
+        let server = make_server().await;
         let http_settings = HttpSettings {
             bind_addr: "127.0.0.1:0".parse().unwrap(),
             allow_non_loopback: false,
@@ -1205,60 +1286,131 @@ mod tests {
         };
         #[cfg(not(target_os = "linux"))]
         let custody = None;
-        let (app, store) = if let Some((origin, _)) = &jwks {
-            build_native_browser_read_only_router_with_login(
-                server,
-                &http_settings,
-                native_config,
-                GoogleNativeLogin {
-                    client: provider_client.clone(),
-                    callback: format!("{ISSUER}/oauth/provider/callback"),
-                    custody,
-                },
-                &format!("{origin}/jwks"),
-            )
-        } else {
-            build_native_browser_read_only_router(
-                server,
-                &http_settings,
-                native_config,
-                client_json.as_bytes(),
-            )
-        }
-        .unwrap();
-        let issue = |subject: &str, refresh: &str| -> String {
-            let mut tokens = fixture_tokens();
-            tokens.refresh_token = Some(SecretString::new(refresh));
-            let credentials =
-                admit_fixture_tokens(&provider_client, subject.to_owned(), tokens).unwrap();
-            let pending = store
-                .begin(NativeAuthorizationRequest {
-                    client_id: "fixture-client".to_owned(),
-                    redirect_uri: REDIRECT.to_owned(),
-                    resource: RESOURCE.to_owned(),
-                    state: "fixture-state".to_owned(),
-                    scopes: scopes.clone(),
-                    s256_challenge: CHALLENGE.to_owned(),
-                })
-                .unwrap();
-            let redirect = store
-                .complete(
-                    pending.expose_secret(),
-                    subject.to_owned(),
-                    &scopes,
-                    Arc::new(credentials),
+        let durable_replica = |server: AnalyticsMcp, pg: Arc<pg_refresh::PgRefreshStore>| {
+            let cluster = std::env::var("GA4_MCP_QUOTA_FIXTURE_CLUSTER_ID").unwrap();
+            let namespace = format!("ga4/browser-fixture/ga4_quota_fixture/{cluster}");
+            let (store, browser) = pg
+                .durable_backends(
+                    native_config.clone(),
+                    provider_client.clone(),
+                    &[8; 32],
+                    &[9; 32],
+                    namespace,
                 )
                 .unwrap();
-            let url = reqwest::Url::parse(redirect.expose_secret()).unwrap();
-            url.query_pairs()
-                .find(|(key, _)| key == "code")
-                .unwrap()
-                .1
-                .into_owned()
+            let login = GoogleNativeLogin {
+                client: provider_client.clone(),
+                callback: format!("{ISSUER}/oauth/provider/callback"),
+                custody: Some(pg),
+            };
+            let origin = &jwks.as_ref().unwrap().0;
+            let app = build_native_browser_read_only_router_with_backend(
+                server,
+                &http_settings,
+                store.clone(),
+                login,
+                &format!("{origin}/jwks"),
+                Some(browser),
+            )
+            .unwrap();
+            (app, store)
         };
-        let mut a_code = (!signed).then(|| issue("google-a", "fixture-refresh-a"));
-        let mut b_code = (!signed).then(|| issue("google-b", "fixture-refresh-b"));
-        let expired_code = issue("google-expired", "fixture-refresh-expired");
+        let (app, store): (Router, Arc<dyn NativeOAuthBackend<GoogleNativeCredentials>>) =
+            if let Some(pg) = &custody {
+                durable_replica(server, pg.clone())
+            } else if let Some((origin, _)) = &jwks {
+                let (app, store) = build_native_browser_read_only_router_with_login(
+                    server,
+                    &http_settings,
+                    native_config.clone(),
+                    GoogleNativeLogin {
+                        client: provider_client.clone(),
+                        callback: format!("{ISSUER}/oauth/provider/callback"),
+                        custody: None,
+                    },
+                    &format!("{origin}/jwks"),
+                )
+                .unwrap();
+                (app, store)
+            } else {
+                let (app, store) = build_native_browser_read_only_router(
+                    server,
+                    &http_settings,
+                    native_config.clone(),
+                    client_json.as_bytes(),
+                )
+                .unwrap();
+                (app, store)
+            };
+        let issue = |subject: &str, refresh: &str| {
+            let subject = subject.to_owned();
+            let refresh = refresh.to_owned();
+            let store = store.clone();
+            let custody = custody.clone();
+            let provider_client = provider_client.clone();
+            let scopes = scopes.clone();
+            async move {
+                let credentials = if let Some(pg) = custody {
+                    let expires = Instant::now() + Duration::from_secs(300);
+                    let grant = pg
+                        .admit(
+                            &subject,
+                            provider_client.clone(),
+                            SecretString::new(refresh),
+                            expires,
+                        )
+                        .await
+                        .unwrap();
+                    GoogleNativeCredentials {
+                        subject: subject.clone(),
+                        provider: ProviderCustody::Durable(grant),
+                        expires,
+                    }
+                } else {
+                    let mut tokens = fixture_tokens();
+                    tokens.refresh_token = Some(SecretString::new(refresh));
+                    admit_fixture_tokens(&provider_client, subject.clone(), tokens).unwrap()
+                };
+                let pending = store
+                    .begin(NativeAuthorizationRequest {
+                        client_id: "fixture-client".to_owned(),
+                        redirect_uri: REDIRECT.to_owned(),
+                        resource: RESOURCE.to_owned(),
+                        state: "fixture-state".to_owned(),
+                        scopes: scopes.clone(),
+                        s256_challenge: CHALLENGE.to_owned(),
+                    })
+                    .await
+                    .unwrap();
+                let redirect = store
+                    .complete(
+                        pending.expose_secret(),
+                        subject,
+                        &scopes,
+                        Arc::new(credentials),
+                    )
+                    .await
+                    .unwrap();
+                reqwest::Url::parse(redirect.expose_secret())
+                    .unwrap()
+                    .query_pairs()
+                    .find(|(key, _)| key == "code")
+                    .unwrap()
+                    .1
+                    .into_owned()
+            }
+        };
+        let mut a_code = if signed {
+            None
+        } else {
+            Some(issue("google-a", "fixture-refresh-a").await)
+        };
+        let mut b_code = if signed {
+            None
+        } else {
+            Some(issue("google-b", "fixture-refresh-b").await)
+        };
+        let expired_code = issue("google-expired", "fixture-refresh-expired").await;
         let mismatched_code = {
             let mut tokens = fixture_tokens();
             tokens.refresh_token = Some(SecretString::new("fixture-refresh-a"));
@@ -1273,6 +1425,7 @@ mod tests {
                     scopes: scopes.clone(),
                     s256_challenge: CHALLENGE.to_owned(),
                 })
+                .await
                 .unwrap();
             let redirect = store
                 .complete(
@@ -1281,25 +1434,48 @@ mod tests {
                     &scopes,
                     Arc::new(credentials),
                 )
-                .unwrap();
-            reqwest::Url::parse(redirect.expose_secret())
-                .unwrap()
-                .query_pairs()
-                .find(|(key, _)| key == "code")
-                .unwrap()
-                .1
-                .into_owned()
+                .await;
+            if custody.is_some() {
+                assert!(redirect.is_err());
+                None
+            } else {
+                Some(
+                    reqwest::Url::parse(redirect.unwrap().expose_secret())
+                        .unwrap()
+                        .query_pairs()
+                        .find(|(key, _)| key == "code")
+                        .unwrap()
+                        .1
+                        .into_owned(),
+                )
+            }
         };
-        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-        let endpoint = format!("http://{}/mcp", listener.local_addr().unwrap());
-        let task = tokio::spawn(async move {
-            axum::serve(
-                listener,
-                app.into_make_service_with_connect_info::<SocketAddr>(),
-            )
-            .await
-            .unwrap();
-        });
+        async fn serve_fixture(app: Router) -> (String, tokio::task::JoinHandle<()>) {
+            let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let endpoint = format!("http://{}/mcp", listener.local_addr().unwrap());
+            let task = tokio::spawn(async move {
+                axum::serve(
+                    listener,
+                    app.into_make_service_with_connect_info::<SocketAddr>(),
+                )
+                .await
+                .unwrap();
+            });
+            (endpoint, task)
+        }
+        let (endpoint, task) = serve_fixture(app).await;
+        #[cfg(target_os = "linux")]
+        let second = if custody.is_some() {
+            let (app, _) = durable_replica(
+                make_server().await,
+                pg_refresh::PgRefreshStore::fixture([7; 32]).await,
+            );
+            Some(serve_fixture(app).await)
+        } else {
+            None
+        };
+        #[cfg(not(target_os = "linux"))]
+        let second: Option<(String, tokio::task::JoinHandle<()>)> = None;
         let http = reqwest::Client::builder()
             .no_proxy()
             .timeout(Duration::from_secs(10))
@@ -1308,6 +1484,9 @@ mod tests {
         // Exercise the real joined public routes without following the
         // Google redirect or sending credentials to an external endpoint.
         let root = endpoint.strip_suffix("/mcp").unwrap();
+        let callback_root = second
+            .as_ref()
+            .map_or(root, |(endpoint, _)| endpoint.strip_suffix("/mcp").unwrap());
         let browser_http = reqwest::Client::builder()
             .no_proxy()
             .redirect(reqwest::redirect::Policy::none())
@@ -1433,7 +1612,7 @@ mod tests {
                     .unwrap();
                 let code = format!("{mode}:{}", params["nonce"]);
                 let callback = browser_http
-                    .get(format!("{root}/oauth/provider/callback"))
+                    .get(format!("{callback_root}/oauth/provider/callback"))
                     .header("cookie", cookie)
                     .query(&[
                         ("state", params["state"].as_str()),
@@ -1497,6 +1676,29 @@ mod tests {
             }
         }
 
+        // Replace the initiating router after consent. The fresh router
+        // must recover grants from PostgreSQL, not memory or sticky routing.
+        #[cfg(target_os = "linux")]
+        let replacement = if custody.is_some() {
+            task.abort();
+            let (app, _) = durable_replica(
+                make_server().await,
+                pg_refresh::PgRefreshStore::fixture([7; 32]).await,
+            );
+            Some(serve_fixture(app).await)
+        } else {
+            None
+        };
+        #[cfg(not(target_os = "linux"))]
+        let replacement: Option<(String, tokio::task::JoinHandle<()>)> = None;
+        let endpoint = replacement
+            .as_ref()
+            .map_or(endpoint.as_str(), |(endpoint, _)| endpoint.as_str());
+        let root = endpoint.strip_suffix("/mcp").unwrap();
+        let second_endpoint = second
+            .as_ref()
+            .map_or(endpoint, |(endpoint, _)| endpoint.as_str());
+
         // Redeem actual local codes over HTTP with PKCE. In signed mode the
         // two principals originated in the signed browser callback above.
         let exchange = |code: &str| {
@@ -1526,10 +1728,14 @@ mod tests {
         let a = redeem(exchange(a_code.as_deref().unwrap())).await;
         let b = redeem(exchange(b_code.as_deref().unwrap())).await;
         let expired = redeem(exchange(&expired_code)).await;
-        let mismatched = redeem(exchange(&mismatched_code)).await;
+        let mismatched = if let Some(code) = mismatched_code {
+            Some(redeem(exchange(&code)).await)
+        } else {
+            None
+        };
         // Replaying a code can revoke its derived grant. Use a separate
         // fixture so the two principals below remain valid.
-        let replay_code = issue("google-replay", "fixture-refresh-a");
+        let replay_code = issue("google-replay", "fixture-refresh-a").await;
         let _replay_token = redeem(exchange(&replay_code)).await;
         assert!(
             !exchange(&replay_code)
@@ -1539,8 +1745,8 @@ mod tests {
                 .status()
                 .is_success()
         );
-        let call = |token: &str| {
-            http.post(&endpoint)
+        let call_on = |endpoint: &str, token: &str| {
+            http.post(endpoint)
                 .bearer_auth(token)
                 .header("accept", "application/json, text/event-stream")
                 .header("mcp-protocol-version", "2026-07-28")
@@ -1559,6 +1765,7 @@ mod tests {
                     }}
                 }))
         };
+        let call = |token: &str| call_on(endpoint, token);
         async fn report(request: reqwest::RequestBuilder) -> Value {
             let response = request.send().await.unwrap();
             assert_eq!(response.status(), axum::http::StatusCode::OK);
@@ -1570,7 +1777,7 @@ mod tests {
         }
         let (first, second) = tokio::join!(
             report(call(a.access_token.expose_secret())),
-            report(call(b.access_token.expose_secret()))
+            report(call_on(second_endpoint, b.access_token.expose_secret()))
         );
         assert!(first.to_string().contains("only-a"));
         assert!(!first.to_string().contains("only-b"));
@@ -1629,8 +1836,8 @@ mod tests {
         }
 
         let (sdk_a, sdk_b) = tokio::join!(
-            sdk_report(&endpoint, a.access_token.expose_secret()),
-            sdk_report(&endpoint, b.access_token.expose_secret())
+            sdk_report(endpoint, a.access_token.expose_secret()),
+            sdk_report(second_endpoint, b.access_token.expose_secret())
         );
         assert!(sdk_a.to_string().contains("only-a"));
         assert!(!sdk_a.to_string().contains("only-b"));
@@ -1639,12 +1846,21 @@ mod tests {
         for denied in [
             call(a.refresh_token.expose_secret()),
             call("fixture-access-a"),
-            call(mismatched.access_token.expose_secret()),
             call(a.access_token.expose_secret()).header(NATIVE_GOOGLE_HEADER, "fixture-access-b"),
             call(a.access_token.expose_secret()).header("mcp-session-id", "fixture-session"),
         ] {
             assert_eq!(
                 denied.send().await.unwrap().status(),
+                axum::http::StatusCode::UNAUTHORIZED
+            );
+        }
+        if let Some(mismatched) = mismatched {
+            assert_eq!(
+                call(mismatched.access_token.expose_secret())
+                    .send()
+                    .await
+                    .unwrap()
+                    .status(),
                 axum::http::StatusCode::UNAUTHORIZED
             );
         }
@@ -1679,7 +1895,7 @@ mod tests {
         let rotated_access = rotated["access_token"].as_str().unwrap();
         assert_ne!(rotated_access, a.access_token.expose_secret());
         let revoked = browser_http
-            .post(format!("{root}/oauth/revoke"))
+            .post(format!("{}/oauth/revoke", second_endpoint.strip_suffix("/mcp").unwrap()))
             .form(&[("client_id", "fixture-client"), ("token", rotated_access)])
             .send()
             .await
@@ -1705,6 +1921,12 @@ mod tests {
                 .contains("only-b")
         );
         task.abort();
+        if let Some((_, task)) = second {
+            task.abort();
+        }
+        if let Some((_, task)) = replacement {
+            task.abort();
+        }
         provider_task.abort();
         if let Some((_, task)) = jwks {
             task.abort();

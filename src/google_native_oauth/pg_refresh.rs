@@ -3,7 +3,7 @@
 //! The database sees encrypted tokens and domain-separated identity digests.
 //! A lease consumes the old token before network I/O. Uncertain exchange,
 //! cancellation, wrong encryption key and database loss deny rather than retry.
-//! This does not persist the toolkit's local MCP authorization/grant state.
+//! Separate encrypted snapshots persist native grants and browser custody.
 
 use super::{GOOGLE_ISSUER, MAX_PROVIDER_ACCESS_TTL, provider_scopes};
 use mcp_toolkit_auth::{
@@ -119,6 +119,75 @@ fn unseal(
 }
 
 impl PgRefreshStore {
+    pub(super) async fn connect_verified(
+        config: &mcp_toolkit_postgres::PgConnectionConfig,
+        expected: &mcp_toolkit_postgres::PgIdentityExpectation,
+        key: &[u8; 32],
+    ) -> Result<Arc<Self>, NativeOAuthError> {
+        let (client, _driver) = tokio::time::timeout(QUERY_TIMEOUT, config.connect())
+            .await
+            .map_err(unavailable)?
+            .map_err(unavailable)?;
+        tokio::time::timeout(
+            QUERY_TIMEOUT,
+            client.batch_execute("SET statement_timeout = '2500ms'; SET lock_timeout = '2000ms'"),
+        )
+        .await
+        .map_err(unavailable)?
+        .map_err(unavailable)?;
+        tokio::time::timeout(
+            QUERY_TIMEOUT,
+            mcp_toolkit_postgres::verify_postgres_identity(&client, expected),
+        )
+        .await
+        .map_err(unavailable)?
+        .map_err(unavailable)?;
+        Ok(Arc::new(Self {
+            client,
+            key: LessSafeKey::new(
+                ring::aead::UnboundKey::new(&ring::aead::AES_256_GCM, key).map_err(unavailable)?,
+            ),
+            inflight: Semaphore::new(64),
+        }))
+    }
+
+    pub(super) fn durable_backends(
+        self: &Arc<Self>,
+        config: mcp_toolkit_auth::native_oauth::NativeOAuthConfig,
+        client: OAuthClientConfig,
+        state_key: &[u8; 32],
+        browser_key: &[u8; 32],
+        namespace: String,
+    ) -> Result<
+        (
+            Arc<dyn mcp_toolkit_auth::native_oauth::NativeOAuthBackend<super::GoogleNativeCredentials>>,
+            Arc<dyn mcp_toolkit_auth::native_oauth::durable::NativeStateRepository>,
+        ),
+        NativeOAuthError,
+    > {
+        use mcp_toolkit_auth::native_oauth::durable::DurableNativeOAuthBackend;
+
+        if state_key == browser_key || *state_key == [0; 32] || *browser_key == [0; 32] {
+            return Err(NativeOAuthError::InvalidConfiguration);
+        }
+        let native = Arc::new(state::PgNativeStateRepository::new(
+            self.clone(),
+            state_key,
+            namespace.clone(),
+        )?);
+        let browser = Arc::new(state::PgNativeStateRepository::new_browser(
+            self.clone(),
+            browser_key,
+            namespace,
+        )?);
+        let backend = DurableNativeOAuthBackend::new(
+            config,
+            native,
+            Arc::new(state::PgNativeCredentialCodec::new(self.clone(), client)),
+        )?;
+        Ok((Arc::new(backend), browser))
+    }
+
     // Deliberately no production configuration or activation. The same
     // toolkit TLS/identity boundary as quota is used by the isolated fixture.
     #[cfg(all(test, target_os = "linux"))]
