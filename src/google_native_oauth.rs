@@ -325,6 +325,9 @@ pub async fn build_durable_native_browser_read_only_router(
         namespace,
     )?;
     login.custody = Some(custody);
+    let quota = crate::distributed_quota::PgQuota::from_env()
+        .await?
+        .ok_or_else(|| anyhow::anyhow!("durable native OAuth requires shared quota admission"))?;
     build_native_browser_read_only_router_with_backend(
         server,
         settings,
@@ -332,6 +335,7 @@ pub async fn build_durable_native_browser_read_only_router(
         login,
         "https://www.googleapis.com/oauth2/v3/certs",
         Some(browser),
+        Some(quota),
     )
 }
 
@@ -356,6 +360,7 @@ fn build_native_browser_read_only_router_with_login(
         login,
         jwks_uri,
         None,
+        None,
     )?;
     Ok((router, store))
 }
@@ -369,6 +374,7 @@ fn build_native_browser_read_only_router_with_backend(
     login: GoogleNativeLogin,
     jwks_uri: &str,
     browser_repository: Option<Arc<dyn NativeStateRepository>>,
+    quota: Option<Arc<crate::distributed_quota::PgQuota>>,
 ) -> anyhow::Result<axum::Router> {
     use mcp_toolkit_auth::{
         AuthConfig, AuthMode, Authenticator,
@@ -510,6 +516,7 @@ fn build_native_browser_read_only_router_with_backend(
         (layer, authenticator),
         store.clone(),
         Some(routes),
+        quota,
     )?;
     Ok(router)
 }
@@ -522,6 +529,7 @@ pub(crate) const NATIVE_GOOGLE_HEADER: &str = "x-ga4-native-google-token";
 pub(crate) struct NativeGrantDispatch {
     pub(crate) authenticator: Arc<mcp_toolkit_auth::Authenticator>,
     pub(crate) store: Arc<dyn NativeOAuthBackend<GoogleNativeCredentials>>,
+    pub(crate) quota: Option<Arc<crate::distributed_quota::PgQuota>>,
 }
 
 pub(crate) async fn dispatch_native_google_grant(
@@ -577,6 +585,16 @@ pub(crate) async fn dispatch_native_google_grant(
         || !read_only_request(&grant.scopes)
     {
         return deny();
+    }
+    // The request-bound witness has already been consumed above. Charge the
+    // verified issuer/subject once, before any upstream credential exchange.
+    // A separate quota middleware would try to consume the same witness twice.
+    if let Some(quota) = &state.quota
+        && let Some(denial) = quota
+            .admission_denial(&surface.issuer, &grant.subject)
+            .await
+    {
+        return denial;
     }
     let Ok(upstream) = grant.credentials.access_token().await else {
         return deny();
@@ -1286,38 +1304,51 @@ mod tests {
         };
         #[cfg(not(target_os = "linux"))]
         let custody = None;
-        let durable_replica = |server: AnalyticsMcp, pg: Arc<pg_refresh::PgRefreshStore>| {
-            let cluster = std::env::var("GA4_MCP_QUOTA_FIXTURE_CLUSTER_ID").unwrap();
-            let namespace = format!("ga4/browser-fixture/ga4_quota_fixture/{cluster}");
-            let (store, browser) = pg
-                .durable_backends(
-                    native_config.clone(),
-                    provider_client.clone(),
-                    &[8; 32],
-                    &[9; 32],
-                    namespace,
+        async fn native_quota_fixture() -> Option<Arc<crate::distributed_quota::PgQuota>> {
+            #[cfg(target_os = "linux")]
+            if std::env::var("GA4_MCP_NATIVE_QUOTA_FIXTURE").as_deref() == Ok("1") {
+                return Some(crate::distributed_quota::PgQuota::fixture().await);
+            }
+            None
+        }
+        let quota_first = native_quota_fixture().await;
+        assert!(quota_first.is_none() || custody.is_some());
+        let durable_replica =
+            |server: AnalyticsMcp,
+             pg: Arc<pg_refresh::PgRefreshStore>,
+             quota: Option<Arc<crate::distributed_quota::PgQuota>>| {
+                let cluster = std::env::var("GA4_MCP_QUOTA_FIXTURE_CLUSTER_ID").unwrap();
+                let namespace = format!("ga4/browser-fixture/ga4_quota_fixture/{cluster}");
+                let (store, browser) = pg
+                    .durable_backends(
+                        native_config.clone(),
+                        provider_client.clone(),
+                        &[8; 32],
+                        &[9; 32],
+                        namespace,
+                    )
+                    .unwrap();
+                let login = GoogleNativeLogin {
+                    client: provider_client.clone(),
+                    callback: format!("{ISSUER}/oauth/provider/callback"),
+                    custody: Some(pg),
+                };
+                let origin = &jwks.as_ref().unwrap().0;
+                let app = build_native_browser_read_only_router_with_backend(
+                    server,
+                    &http_settings,
+                    store.clone(),
+                    login,
+                    &format!("{origin}/jwks"),
+                    Some(browser),
+                    quota,
                 )
                 .unwrap();
-            let login = GoogleNativeLogin {
-                client: provider_client.clone(),
-                callback: format!("{ISSUER}/oauth/provider/callback"),
-                custody: Some(pg),
+                (app, store)
             };
-            let origin = &jwks.as_ref().unwrap().0;
-            let app = build_native_browser_read_only_router_with_backend(
-                server,
-                &http_settings,
-                store.clone(),
-                login,
-                &format!("{origin}/jwks"),
-                Some(browser),
-            )
-            .unwrap();
-            (app, store)
-        };
         let (app, store): (Router, Arc<dyn NativeOAuthBackend<GoogleNativeCredentials>>) =
             if let Some(pg) = &custody {
-                durable_replica(server, pg.clone())
+                durable_replica(server, pg.clone(), quota_first)
             } else if let Some((origin, _)) = &jwks {
                 let (app, store) = build_native_browser_read_only_router_with_login(
                     server,
@@ -1469,6 +1500,7 @@ mod tests {
             let (app, _) = durable_replica(
                 make_server().await,
                 pg_refresh::PgRefreshStore::fixture([7; 32]).await,
+                native_quota_fixture().await,
             );
             Some(serve_fixture(app).await)
         } else {
@@ -1679,11 +1711,14 @@ mod tests {
         // Replace the initiating router after consent. The fresh router
         // must recover grants from PostgreSQL, not memory or sticky routing.
         #[cfg(target_os = "linux")]
+        let quota_replacement = native_quota_fixture().await;
+        #[cfg(target_os = "linux")]
         let replacement = if custody.is_some() {
             task.abort();
             let (app, _) = durable_replica(
                 make_server().await,
                 pg_refresh::PgRefreshStore::fixture([7; 32]).await,
+                quota_replacement.clone(),
             );
             Some(serve_fixture(app).await)
         } else {
@@ -1775,6 +1810,57 @@ mod tests {
             assert_eq!(payload["ok"], true, "{result}");
             payload["data"].clone()
         }
+        #[cfg(target_os = "linux")]
+        if let Some(quota) = quota_replacement.as_ref() {
+            quota.fixture_prepare_window().await;
+            assert_eq!(
+                http.get(format!("{root}/health"))
+                    .send()
+                    .await
+                    .unwrap()
+                    .status(),
+                axum::http::StatusCode::OK
+            );
+            let token_a = a.access_token.expose_secret();
+            let token_b = b.access_token.expose_secret();
+            assert!(report(call(token_a)).await.to_string().contains("only-a"));
+            assert!(
+                report(call_on(second_endpoint, token_a))
+                    .await
+                    .to_string()
+                    .contains("only-a")
+            );
+            assert_eq!(
+                call(token_a).send().await.unwrap().status(),
+                axum::http::StatusCode::TOO_MANY_REQUESTS
+            );
+            assert!(report(call(token_b)).await.to_string().contains("only-b"));
+            assert_eq!(
+                call_on(second_endpoint, token_b)
+                    .send()
+                    .await
+                    .unwrap()
+                    .status(),
+                axum::http::StatusCode::TOO_MANY_REQUESTS
+            );
+            assert_eq!(calls.load(Ordering::SeqCst), 3);
+            quota.fixture_disconnect().await;
+            assert_eq!(
+                call(token_b).send().await.unwrap().status(),
+                axum::http::StatusCode::SERVICE_UNAVAILABLE
+            );
+            assert_eq!(
+                http.get(format!("{root}/health"))
+                    .send()
+                    .await
+                    .unwrap()
+                    .status(),
+                axum::http::StatusCode::SERVICE_UNAVAILABLE
+            );
+            assert_eq!(calls.load(Ordering::SeqCst), 3);
+            return;
+        }
+
         let (first, second_report) = tokio::join!(
             report(call(a.access_token.expose_secret())),
             report(call_on(second_endpoint, b.access_token.expose_secret()))

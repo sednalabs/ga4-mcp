@@ -165,7 +165,8 @@ pub(crate) fn build_http_router(
 }
 
 // Shared quota applies to strict externally authenticated read-only and
-// contained hosted scratchpad routes. Native OAuth remains a separate gate.
+// contained hosted scratchpad routes. Native OAuth uses its own single-witness
+// middleware to share the same atomic database admission.
 pub(crate) fn build_http_router_with_quota(
     server: AnalyticsMcp,
     settings: &HttpSettings,
@@ -215,7 +216,7 @@ pub fn build_native_read_only_router(
         >,
     >,
 ) -> Result<Router> {
-    build_native_read_only_router_with_routes(server, settings, auth_layer, store, None)
+    build_native_read_only_router_with_routes(server, settings, auth_layer, store, None, None)
 }
 
 // Keep native public OAuth routes outside the resource authenticator, but
@@ -230,6 +231,7 @@ pub(crate) fn build_native_read_only_router_with_routes(
             >,
     >,
     native_routes: Option<Router>,
+    quota: Option<Arc<crate::distributed_quota::PgQuota>>,
 ) -> Result<Router> {
     use crate::config::{CapabilityProfile, UpstreamTokenSource};
     use crate::google_native_oauth::{NATIVE_GOOGLE_HEADER, NativeGrantDispatch};
@@ -250,6 +252,7 @@ pub(crate) fn build_native_read_only_router_with_routes(
     let dispatch = NativeGrantDispatch {
         authenticator: auth_layer.1.clone(),
         store,
+        quota: quota.clone(),
     };
     build_http_router_inner(
         server,
@@ -257,7 +260,7 @@ pub(crate) fn build_native_read_only_router_with_routes(
         Some(auth_layer),
         Some(dispatch),
         native_routes,
-        None,
+        quota,
     )
 }
 
