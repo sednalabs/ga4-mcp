@@ -229,6 +229,12 @@
       "name": "check_report_compatibility"
     },
     {
+      "annotations": {
+        "destructiveHint": false,
+        "idempotentHint": false,
+        "openWorldHint": true,
+        "readOnlyHint": false
+      },
       "description": "Create one GA4 custom dimension after explicit client approval (local mutation profile only).",
       "inputSchema": {
         "$defs": {
@@ -292,6 +298,12 @@
       "name": "create_custom_dimension"
     },
     {
+      "annotations": {
+        "destructiveHint": false,
+        "idempotentHint": false,
+        "openWorldHint": true,
+        "readOnlyHint": false
+      },
       "description": "Create one GA4 key event after explicit client approval (local mutation profile only).",
       "inputSchema": {
         "$defs": {
@@ -351,6 +363,12 @@
       "name": "create_key_event"
     },
     {
+      "annotations": {
+        "destructiveHint": false,
+        "idempotentHint": false,
+        "openWorldHint": true,
+        "readOnlyHint": false
+      },
       "description": "Create one GA4 reporting annotation after explicit client approval (local mutation profile only).",
       "inputSchema": {
         "$defs": {
@@ -2037,7 +2055,7 @@
       "name": "run_property_access_report"
     },
     {
-      "description": "Runs a Google Analytics realtime report using the Data API.",
+      "description": "Runs a Google Analytics realtime report using the Data API. Realtime results support a bounded row limit but not offset or cursor pagination.",
       "inputSchema": {
         "$defs": {
           "PropertyId": {
@@ -2097,7 +2115,7 @@
         "properties": {
           "cursor": {
             "default": null,
-            "description": "Opaque pagination cursor from `meta.next_cursor`.",
+            "description": "Realtime reports do not return a pagination cursor because the upstream API has no offset field.",
             "type": [
               "string",
               "null"
@@ -2165,6 +2183,7 @@
           },
           "offset": {
             "default": null,
+            "description": "Realtime API requests accept a result limit but do not support offset pagination.",
             "format": "uint64",
             "minimum": 0,
             "type": [
@@ -2547,7 +2566,7 @@
       "name": "scratchpad_get_runtime_limits"
     },
     {
-      "description": "Runs a GA realtime report and ingests the returned rows into a normalized scratchpad DuckDB table.",
+      "description": "Runs one bounded GA realtime report request and ingests its returned rows into a normalized scratchpad DuckDB table. Realtime API offset pagination is not supported.",
       "inputSchema": {
         "$defs": {
           "PropertyId": {
@@ -2612,7 +2631,7 @@
           },
           "cursor": {
             "default": null,
-            "description": "Opaque pagination cursor from `meta.next_cursor`.",
+            "description": "Realtime reports do not return a pagination cursor because the upstream API has no offset field.",
             "type": [
               "string",
               "null"
@@ -2680,6 +2699,7 @@
           },
           "offset": {
             "default": null,
+            "description": "Realtime API requests accept a result limit but do not support offset pagination.",
             "format": "uint64",
             "minimum": 0,
             "type": [
@@ -3587,7 +3607,6 @@
                 "type": "null"
               }
             ],
-            "default": null,
             "description": "Optional child property filter, as an integer or resource name."
           },
           "resource_types": {
