@@ -91,6 +91,12 @@ jobs:
           grep -F '1 passed; 0 failed' oauth-pg.log
           cargo test --locked --lib google_native_oauth::tests::signed_google_callback -- --exact | tee oauth-browser-pg.log
           grep -F '1 passed; 0 failed' oauth-browser-pg.log
+          # New isolated run: operator resets only the disposable fixture, not production.
+          sudo -u postgres psql -v ON_ERROR_STOP=1 -d ga4_quota_fixture \
+            -c 'TRUNCATE ga4_mcp_oauth.refresh_grant, ga4_mcp_oauth.native_state, ga4_mcp_oauth.browser_state, ga4_mcp_quota.principal_usage; INSERT INTO ga4_mcp_oauth.native_state DEFAULT VALUES; INSERT INTO ga4_mcp_oauth.browser_state DEFAULT VALUES; UPDATE ga4_mcp_quota.policy SET window_index = -1, used = 0'
+          GA4_MCP_NATIVE_QUOTA_FIXTURE=1 GA4_MCP_QUOTA_PG_FIXTURE=1 \
+            cargo test --locked --lib google_native_oauth::tests::signed_google_callback -- --exact | tee oauth-quota-pg.log
+          grep -F '1 passed; 0 failed' oauth-quota-pg.log
           # The following fixture uses a distinct native policy and starts
           # from a clean operator-owned row. This is the isolated CI database.
           sudo -u postgres psql -v ON_ERROR_STOP=1 -d ga4_quota_fixture \

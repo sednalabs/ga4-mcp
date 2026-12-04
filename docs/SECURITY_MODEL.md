@@ -198,8 +198,12 @@ identity on all replicas. Never commit, log or pass keys on a command line.
 Do not replace keys in place: existing encrypted state would become unreadable.
 There is no qualified online key migration or production provisioning path.
 Database failure, identity mismatch and invalid custody deny rather than
-fall back to process-local grants. The read-only scope and separate upstream
-Google credentials remain mandatory.
+fall back to process-local grants. The durable constructor also requires the
+operator-owned shared PostgreSQL admission policy (`GA4_MCP_QUOTA_DSN`,
+`GA4_MCP_QUOTA_CLUSTER_ID`, `GA4_MCP_QUOTA_DATABASE`). The same verified
+issuer/subject witness charges one shared principal/global budget before
+Google credential exchange; quota failure denies the request. The read-only
+scope and separate upstream Google credentials remain mandatory.
 
 Production mounting remains disabled. A packaged deployment with operator key
 provisioning, distributed admission, TLS and isolation must be qualified before
