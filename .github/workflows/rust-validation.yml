@@ -123,8 +123,57 @@ jobs:
           cargo test --locked --lib google_native_oauth::pg_refresh::state::tests::independent_native_state_connections_and_atomic_retirement -- --exact --ignored | tee oauth-native-state-pg.log
           grep -F '1 passed; 0 failed' oauth-native-state-pg.log
 
-      - name: Print tool inventory
+      - name: Qualify generated tool catalogue against committed schema
         run: |
           set -euo pipefail
-          cargo run --locked --bin ga4-mcp -- --print-tools > /tmp/tools.json
-          test -s /tmp/tools.json
+          cargo build --locked --bin ga4-mcp
+          # Offline introspection only. No provider credentials or API calls.
+          unset GOOGLE_ANALYTICS_MCP_OAUTH_CLIENT_SECRET_JSON GOOGLE_ANALYTICS_MCP_OAUTH_REFRESH_TOKEN GOOGLE_APPLICATION_CREDENTIALS
+          export GOOGLE_ANALYTICS_MCP_SCOPE=https://www.googleapis.com/auth/analytics.readonly
+          python3 - <<'PY'
+          import difflib
+          import json
+          import subprocess
+          from pathlib import Path
+
+          expected = json.loads(Path("spec/tool_schema_snapshot.v1.json").read_text(encoding="utf-8"))
+          names = [tool["name"] for tool in expected["tools"]]
+          if len(names) != len(set(names)):
+              raise SystemExit("Duplicate tool names in committed snapshot")
+
+          def canonical(value):
+              return json.dumps(value, sort_keys=True, indent=2, ensure_ascii=False)
+
+          def read_catalogue(profile, flag):
+              result = subprocess.run(
+                  ["target/debug/ga4-mcp", "--upstream-token-source", "request_header",
+                   "--capability-profile", profile, flag],
+                  check=True, stdout=subprocess.PIPE, text=True, timeout=60,
+              )
+              return json.loads(result.stdout)
+
+          failed = False
+          for profile in ("read_only", "scratchpad"):
+              inventory = read_catalogue(profile, "--print-tools")
+              if not isinstance(inventory, list) or sorted(inventory) != sorted(names):
+                  print(f"{profile}: tool inventory differs from committed snapshot")
+                  failed = True
+              actual = read_catalogue(profile, "--print-tool-schema")
+              expected_text, actual_text = canonical(expected), canonical(actual)
+              if actual_text != expected_text:
+                  print(f"{profile}: generated tool schema differs from committed snapshot")
+                  diff = difflib.unified_diff(
+                      expected_text.splitlines(), actual_text.splitlines(),
+                      fromfile="committed", tofile=f"generated/{profile}", lineterm="",
+                  )
+                  for index, line in enumerate(diff):
+                      if index == 160:
+                          print("... further differences omitted")
+                          break
+                      print(line)
+                  failed = True
+              else:
+                  print(f"{profile}: full generated catalogue matches committed snapshot")
+          if failed:
+              raise SystemExit(1)
+          PY
