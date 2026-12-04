@@ -209,12 +209,15 @@ Production mounting remains disabled. The non-default
 `native-oauth-candidate` Cargo feature is exclusively for disposable
 qualification builds. The normal release executable rejects
 `GA4_MCP_NATIVE_OAUTH_CANDIDATE_CONFIG` rather than falling back. Candidate
-configuration is an absolute JSON file path, with explicit `issuer`,
-`clients` (each `client_id` and exact `redirect_uris`),
-`google_client_file`, `database_dsn_file`, `cluster_id`, `database`,
-`environment`, `deployment`, and three absolute raw 32-byte key file paths
-(`refresh_key_file`, `authorization_key_file`, `browser_key_file`).
-Keep all files operator-owned, read-only and private. Candidate builds
+configuration must be `/run/ga4-native-oauth/config.json` on Unix, with
+explicit `issuer`, `clients` (each `client_id` and exact `redirect_uris`),
+`cluster_id`, `database`, `environment`, and `deployment`. The directory
+must not be group/world writable. Its fixed files are `google-client.json`,
+`database-dsn`, and raw 32-byte `refresh.key`, `authorization.key`,
+`browser.key`. All files must be private regular files (0400 or 0600),
+owned by the directory owner and readable by the service user. Mount the
+directory read-only; symlinks and arbitrary credential paths are rejected.
+A canonical HTTPS issuer has no trailing slash. Candidate builds
 require stateless TLS, read-only request-header mode using
 `x-ga4-native-google-token`, no external authentication configuration,
 no ambient credentials, and the shared quota policy above. The internal

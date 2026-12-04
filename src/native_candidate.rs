@@ -3,7 +3,7 @@
 use std::collections::BTreeSet;
 use std::ffi::OsString;
 use std::io::Read;
-use std::path::{Path, PathBuf};
+use std::fs::File;
 use std::time::Duration;
 
 use anyhow::{Result, anyhow, bail};
@@ -31,36 +31,94 @@ struct Registration {
 pub struct Candidate {
     issuer: String,
     clients: Vec<Registration>,
-    google_client_file: PathBuf,
-    database_dsn_file: PathBuf,
     cluster_id: String,
     database: String,
     environment: String,
     deployment: String,
-    refresh_key_file: PathBuf,
-    authorization_key_file: PathBuf,
-    browser_key_file: PathBuf,
+    #[serde(skip)]
+    custody: Option<File>,
 }
 
-fn read_bounded(path: &Path, limit: usize) -> Result<Vec<u8>> {
-    if !path.is_absolute() {
-        bail!("native candidate requires absolute configuration paths");
+// The candidate is deliberately restricted to a single operator-controlled
+// directory. No path in the JSON or environment can select a different file.
+const CONFIG_PATH: &str = "/run/ga4-native-oauth/config.json";
+
+#[derive(Clone, Copy)]
+enum CustodyFile {
+    Configuration,
+    GoogleClient,
+    DatabaseDsn,
+    RefreshKey,
+    AuthorizationKey,
+    BrowserKey,
+}
+
+impl CustodyFile {
+    #[cfg(unix)]
+    fn name(self) -> &'static str {
+        match self {
+            Self::Configuration => "config.json",
+            Self::GoogleClient => "google-client.json",
+            Self::DatabaseDsn => "database-dsn",
+            Self::RefreshKey => "refresh.key",
+            Self::AuthorizationKey => "authorization.key",
+            Self::BrowserKey => "browser.key",
+        }
     }
-    // Reject nonregular files before opening, then recheck the open handle.
-    if !std::fs::metadata(path)
-        .map_err(|_| anyhow!("native candidate file unavailable"))?
-        .is_file()
-    {
-        bail!("native candidate requires regular files");
-    }
-    let file = std::fs::File::open(path)
-        .map_err(|_| anyhow!("native candidate file unavailable"))?;
-    if !file
+}
+
+#[cfg(unix)]
+fn open_custody_directory() -> Result<File> {
+    use rustix::fs::{Mode, OFlags, open};
+    let directory = open(
+        "/run/ga4-native-oauth",
+        OFlags::RDONLY | OFlags::DIRECTORY | OFlags::NOFOLLOW | OFlags::CLOEXEC,
+        Mode::empty(),
+    )
+    .map_err(|_| anyhow!("native candidate custody directory unavailable"))?;
+    let directory = File::from(directory);
+    validate_directory(&directory)?;
+    Ok(directory)
+}
+
+#[cfg(unix)]
+fn validate_directory(directory: &File) -> Result<u32> {
+    use std::os::unix::fs::MetadataExt;
+    let metadata = directory
         .metadata()
-        .map_err(|_| anyhow!("native candidate metadata unavailable"))?
-        .is_file()
-    {
-        bail!("native candidate requires regular files");
+        .map_err(|_| anyhow!("native candidate custody metadata unavailable"))?;
+    if !metadata.is_dir() || metadata.mode() & 0o022 != 0 {
+        bail!("native candidate requires a protected custody directory");
+    }
+    Ok(metadata.uid())
+}
+
+#[cfg(not(unix))]
+fn open_custody_directory() -> Result<File> {
+    bail!("native candidate custody requires Unix")
+}
+
+#[cfg(unix)]
+fn read_bounded(directory: &File, name: CustodyFile, limit: usize) -> Result<Vec<u8>> {
+    use rustix::fs::{Mode, OFlags, openat};
+    use std::os::unix::fs::MetadataExt;
+
+    let owner = validate_directory(directory)?;
+    // Open relative to the pinned directory descriptor. NOFOLLOW rejects
+    // symlinks; NONBLOCK prevents a substituted FIFO from blocking startup.
+    let fd = openat(
+        directory,
+        name.name(),
+        OFlags::RDONLY | OFlags::NOFOLLOW | OFlags::NONBLOCK | OFlags::CLOEXEC,
+        Mode::empty(),
+    )
+    .map_err(|_| anyhow!("native candidate file unavailable"))?;
+    let file = File::from(fd);
+    let metadata = file
+        .metadata()
+        .map_err(|_| anyhow!("native candidate metadata unavailable"))?;
+    if !metadata.is_file() || metadata.uid() != owner || metadata.mode() & 0o077 != 0 {
+        bail!("native candidate requires private regular files owned by the custody owner");
     }
     let mut bytes = Vec::new();
     file.take((limit + 1) as u64)
@@ -72,19 +130,36 @@ fn read_bounded(path: &Path, limit: usize) -> Result<Vec<u8>> {
     Ok(bytes)
 }
 
-fn read_key(path: &Path) -> Result<[u8; 32]> {
-    read_bounded(path, 32)?
+#[cfg(not(unix))]
+fn read_bounded(_directory: &File, _name: CustodyFile, _limit: usize) -> Result<Vec<u8>> {
+    bail!("native candidate custody requires Unix")
+}
+
+fn read_key(directory: &File, name: CustodyFile) -> Result<[u8; 32]> {
+    read_bounded(directory, name, 32)?
         .try_into()
         .map_err(|_| anyhow!("native candidate requires raw 32-byte keys"))
 }
 
 impl Candidate {
     pub fn load(path: OsString) -> Result<Self> {
-        let bytes = read_bounded(Path::new(&path), 65_536)?;
-        serde_json::from_slice(&bytes).map_err(|_| anyhow!("invalid native candidate configuration"))
+        if path.as_os_str() != std::ffi::OsStr::new(CONFIG_PATH) {
+            bail!("native candidate requires the fixed custody configuration path");
+        }
+        let directory = open_custody_directory()?;
+        let bytes = read_bounded(&directory, CustodyFile::Configuration, 65_536)?;
+        let mut candidate: Self = serde_json::from_slice(&bytes)
+            .map_err(|_| anyhow!("invalid native candidate configuration"))?;
+        candidate.custody = Some(directory);
+        Ok(candidate)
     }
 
     fn config(&self) -> Result<NativeOAuthConfig> {
+        // Issuer equality is security-sensitive: reject a noncanonical issuer
+        // instead of silently changing the identity registered with clients.
+        if self.issuer.ends_with('/') {
+            bail!("native candidate issuer must omit the trailing slash");
+        }
         let origin = reqwest::Url::parse(&self.issuer)
             .map_err(|_| anyhow!("invalid native candidate issuer"))?;
         if origin.scheme() != "https"
@@ -124,20 +199,32 @@ impl Candidate {
     }
 
     pub fn http_settings(&self, settings: &Settings) -> Result<HttpSettings> {
-        if settings.capability_profile != CapabilityProfile::ReadOnly
-            || settings.upstream_token_source != UpstreamTokenSource::RequestHeader
+        if settings.capability_profile != CapabilityProfile::ReadOnly {
+            bail!("native candidate requires the read-only capability profile");
+        }
+        if settings.upstream_token_source != UpstreamTokenSource::RequestHeader
             || settings.upstream_token_header != NATIVE_GOOGLE_HEADER
-            || settings.analytics_scope != DEFAULT_ANALYTICS_SCOPE
-            || settings.admin_base_url != "https://analyticsadmin.googleapis.com"
+        {
+            bail!("native candidate requires the dedicated grant credential header");
+        }
+        if settings.analytics_scope != DEFAULT_ANALYTICS_SCOPE {
+            bail!("native candidate requires the default read-only Google scope");
+        }
+        if settings.admin_base_url != "https://analyticsadmin.googleapis.com"
             || settings.data_base_url != "https://analyticsdata.googleapis.com"
-            || settings.oauth_client_secret_json.is_some()
+        {
+            bail!("native candidate requires the official Google API origins");
+        }
+        if settings.oauth_client_secret_json.is_some()
             || settings.oauth_refresh_token.is_some()
             || settings.shared_adc
-            || std::env::vars_os().any(|(name, _)| {
-                name.to_string_lossy().starts_with("GA4_MCP_AUTH_")
-            })
         {
-            bail!("native candidate requires exclusive read-only grant authority");
+            bail!("native candidate forbids ambient and shared Google credentials");
+        }
+        if std::env::vars_os()
+            .any(|(name, _)| name.to_string_lossy().starts_with("GA4_MCP_AUTH_"))
+        {
+            bail!("native candidate conflicts with external authentication configuration");
         }
         let config = self.config()?;
         let scopes = vec!["ga4:read".to_owned()];
@@ -170,8 +257,12 @@ impl Candidate {
 
     pub async fn serve(self, server: AnalyticsMcp, settings: HttpSettings) -> Result<()> {
         let config = self.config()?;
-        let google_client = read_bounded(&self.google_client_file, 65_536)?;
-        let dsn_bytes = read_bounded(&self.database_dsn_file, 8192)?;
+        let custody = self
+            .custody
+            .as_ref()
+            .ok_or_else(|| anyhow!("native candidate custody is not open"))?;
+        let google_client = read_bounded(custody, CustodyFile::GoogleClient, 65_536)?;
+        let dsn_bytes = read_bounded(custody, CustodyFile::DatabaseDsn, 8192)?;
         let dsn = std::str::from_utf8(&dsn_bytes)
             .map_err(|_| anyhow!("invalid native candidate database configuration"))?;
         let database = PgConnectionConfig::from_dsn(dsn.trim())
@@ -183,9 +274,9 @@ impl Candidate {
             self.database,
         )
         .map_err(|_| anyhow!("invalid native candidate database identity"))?;
-        let refresh = read_key(&self.refresh_key_file)?;
-        let authorization = read_key(&self.authorization_key_file)?;
-        let browser = read_key(&self.browser_key_file)?;
+        let refresh = read_key(custody, CustodyFile::RefreshKey)?;
+        let authorization = read_key(custody, CustodyFile::AuthorizationKey)?;
+        let browser = read_key(custody, CustodyFile::BrowserKey)?;
         let router = crate::google_native_oauth::build_durable_native_browser_read_only_router(
             server,
             &settings,
@@ -213,15 +304,10 @@ mod tests {
         serde_json::from_value(serde_json::json!({
             "issuer": "https://native.example",
             "clients": [{"client_id": "fixture", "redirect_uris": ["http://127.0.0.1:5555/callback"]}],
-            "google_client_file": "/unused/client",
-            "database_dsn_file": "/unused/dsn",
             "cluster_id": "123456",
             "database": "fixture",
             "environment": "fixture",
-            "deployment": "fixture",
-            "refresh_key_file": "/unused/refresh",
-            "authorization_key_file": "/unused/authorization",
-            "browser_key_file": "/unused/browser"
+            "deployment": "fixture"
         }))
         .unwrap()
     }
@@ -231,7 +317,10 @@ mod tests {
         let mut candidate = sample();
         let config = candidate.config().unwrap();
         assert_eq!(config.resource, "https://native.example/mcp");
-        assert_eq!(config.clients[0].scopes, BTreeSet::from(["ga4:read".to_owned()]));
+        assert_eq!(
+            config.clients[0].scopes,
+            BTreeSet::from(["ga4:read".to_owned()])
+        );
         for invalid in [
             "http://native.example",
             "https://user@native.example",
@@ -248,16 +337,48 @@ mod tests {
     }
 
     #[test]
-    fn custody_file_bounds_are_exact() {
-        let path = std::env::temp_dir().join(format!("ga4-candidate-{}", uuid::Uuid::new_v4()));
-        std::fs::write(&path, [7_u8; 32]).unwrap();
-        assert_eq!(read_key(&path).unwrap(), [7_u8; 32]);
+    fn arbitrary_configuration_paths_are_denied() {
+        assert!(Candidate::load(OsString::from("/tmp/config.json")).is_err());
+        assert!(Candidate::load(OsString::from("config.json")).is_err());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn custody_file_bounds_and_types_are_exact() {
+        use std::io::Write;
+        use std::os::unix::fs::{DirBuilderExt, OpenOptionsExt, PermissionsExt, symlink};
+
+        let root = std::env::temp_dir().join(format!("ga4-candidate-{}", uuid::Uuid::new_v4()));
+        std::fs::DirBuilder::new()
+            .mode(0o700)
+            .create(&root)
+            .unwrap();
+        let directory = File::open(&root).unwrap();
+        let path = root.join(CustodyFile::RefreshKey.name());
+        let mut file = std::fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .mode(0o600)
+            .open(&path)
+            .unwrap();
+        file.write_all(&[7_u8; 32]).unwrap();
+        drop(file);
+        let read = || read_key(&directory, CustodyFile::RefreshKey);
+        assert_eq!(read().unwrap(), [7_u8; 32]);
         std::fs::write(&path, [7_u8; 33]).unwrap();
-        assert!(read_key(&path).is_err());
+        assert!(read().is_err());
         std::fs::write(&path, [7_u8; 31]).unwrap();
-        assert!(read_key(&path).is_err());
+        assert!(read().is_err());
+        std::fs::write(&path, [7_u8; 32]).unwrap();
+        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o644)).unwrap();
+        assert!(read().is_err());
         std::fs::remove_file(&path).unwrap();
-        assert!(read_key(&path).is_err());
-        assert!(read_key(Path::new("relative")).is_err());
+        assert!(read().is_err());
+        symlink("/dev/null", &path).unwrap();
+        assert!(read().is_err());
+        std::fs::remove_file(&path).unwrap();
+        std::fs::create_dir(&path).unwrap();
+        assert!(read().is_err());
+        std::fs::remove_dir_all(&root).unwrap();
     }
 }

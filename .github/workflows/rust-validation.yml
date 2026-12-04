@@ -56,7 +56,11 @@ jobs:
           if GA4_MCP_NATIVE_OAUTH_CANDIDATE_CONFIG=/nonexistent target/debug/ga4-mcp-http > /tmp/native-candidate.log 2>&1; then
             exit 1
           fi
-          grep -F 'native candidate file unavailable' /tmp/native-candidate.log
+          grep -F 'native candidate requires the fixed custody configuration path' /tmp/native-candidate.log
+          if GA4_MCP_NATIVE_OAUTH_CANDIDATE_CONFIG=/run/ga4-native-oauth/config.json target/debug/ga4-mcp-http > /tmp/native-custody.log 2>&1; then
+            exit 1
+          fi
+          grep -F 'native candidate custody directory unavailable' /tmp/native-custody.log
 
       - name: Provision isolated PostgreSQL quota fixture
         run: |
