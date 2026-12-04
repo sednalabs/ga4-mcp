@@ -43,6 +43,21 @@ jobs:
       - name: Unit and integration tests
         run: cargo test --locked
 
+      - name: Qualify native candidate configuration and release containment
+        run: |
+          set -euo pipefail
+          cargo build --locked --bin ga4-mcp-http
+          if GA4_MCP_NATIVE_OAUTH_CANDIDATE_CONFIG=/nonexistent target/debug/ga4-mcp-http > /tmp/native-release.log 2>&1; then
+            exit 1
+          fi
+          grep -F 'native OAuth candidate is not included' /tmp/native-release.log
+          cargo test --locked --features native-oauth-candidate --lib native_candidate::tests
+          cargo build --locked --features native-oauth-candidate --bin ga4-mcp-http
+          if GA4_MCP_NATIVE_OAUTH_CANDIDATE_CONFIG=/nonexistent target/debug/ga4-mcp-http > /tmp/native-candidate.log 2>&1; then
+            exit 1
+          fi
+          grep -F 'native candidate file unavailable' /tmp/native-candidate.log
+
       - name: Provision isolated PostgreSQL quota fixture
         run: |
           set -euo pipefail

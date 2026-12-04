@@ -204,3 +204,60 @@ impl Candidate {
         crate::http_runtime::serve_router(router, settings).await
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn sample() -> Candidate {
+        serde_json::from_value(serde_json::json!({
+            "issuer": "https://native.example",
+            "clients": [{"client_id": "fixture", "redirect_uris": ["http://127.0.0.1:5555/callback"]}],
+            "google_client_file": "/unused/client",
+            "database_dsn_file": "/unused/dsn",
+            "cluster_id": "123456",
+            "database": "fixture",
+            "environment": "fixture",
+            "deployment": "fixture",
+            "refresh_key_file": "/unused/refresh",
+            "authorization_key_file": "/unused/authorization",
+            "browser_key_file": "/unused/browser"
+        }))
+        .unwrap()
+    }
+
+    #[test]
+    fn registration_is_read_only_and_exact_origin() {
+        let mut candidate = sample();
+        let config = candidate.config().unwrap();
+        assert_eq!(config.resource, "https://native.example/mcp");
+        assert_eq!(config.clients[0].scopes, BTreeSet::from(["ga4:read".to_owned()]));
+        for invalid in [
+            "http://native.example",
+            "https://user@native.example",
+            "https://native.example/path",
+            "https://native.example?query",
+            "https://native.example/",
+        ] {
+            candidate.issuer = invalid.to_owned();
+            assert!(candidate.config().is_err());
+        }
+        candidate.issuer = "https://native.example".to_owned();
+        candidate.clients.clear();
+        assert!(candidate.config().is_err());
+    }
+
+    #[test]
+    fn custody_file_bounds_are_exact() {
+        let path = std::env::temp_dir().join(format!("ga4-candidate-{}", uuid::Uuid::new_v4()));
+        std::fs::write(&path, [7_u8; 32]).unwrap();
+        assert_eq!(read_key(&path).unwrap(), [7_u8; 32]);
+        std::fs::write(&path, [7_u8; 33]).unwrap();
+        assert!(read_key(&path).is_err());
+        std::fs::write(&path, [7_u8; 31]).unwrap();
+        assert!(read_key(&path).is_err());
+        std::fs::remove_file(&path).unwrap();
+        assert!(read_key(&path).is_err());
+        assert!(read_key(Path::new("relative")).is_err());
+    }
+}
