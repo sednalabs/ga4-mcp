@@ -445,9 +445,10 @@ All settings are available as CLI flags and env vars.
 
 The ordinary external JWKS, introspection and delegation modes remain supported.
 Native browser OAuth with bound Google credentials has offline router/SDK fixtures,
-but the production HTTP entrypoint does not mount it. Grant custody and quotas
-are not durable across independent replicas; do not treat stateless transport
-as distributed authorization or enable shared scratchpads. See the
+including contained PostgreSQL custody across independent routers and restart.
+The production HTTP entrypoint does not mount native OAuth. Separate PostgreSQL
+quota fixtures exercise shared admission, but packaged production qualification
+and activation gates remain outstanding. Do not enable shared scratchpads. See the
 [security model](docs/SECURITY_MODEL.md) for deployment restrictions.
 
 ## Security Posture
