@@ -98,6 +98,10 @@ pub async fn run_http_server(mut server: AnalyticsMcp, mut settings: HttpSetting
         None => build_http_router(server, &settings, auth_layer)?,
     };
 
+    serve_router(router, settings).await
+}
+
+pub(crate) async fn serve_router(router: Router, settings: HttpSettings) -> Result<()> {
     mcp_toolkit_observability::emit_event(
         mcp_toolkit_observability::Level::INFO,
         "ga4_mcp.startup",

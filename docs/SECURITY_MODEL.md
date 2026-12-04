@@ -205,7 +205,29 @@ issuer/subject witness charges one shared principal/global budget before
 Google credential exchange; quota failure denies the request. The read-only
 scope and separate upstream Google credentials remain mandatory.
 
-Production mounting remains disabled. A packaged deployment with operator key
+Production mounting remains disabled. The non-default
+`native-oauth-candidate` Cargo feature is exclusively for disposable
+qualification builds. The normal release executable rejects
+`GA4_MCP_NATIVE_OAUTH_CANDIDATE_CONFIG` rather than falling back. Candidate
+configuration must be `/run/ga4-native-oauth/config.json` on Unix, with
+explicit `issuer`, `clients` (each `client_id` and exact `redirect_uris`),
+`cluster_id`, `database`, `environment`, and `deployment`. The directory
+must not be group/world writable. Its fixed files are `google-client.json`,
+`database-dsn`, and raw 32-byte `refresh.key`, `authorization.key`,
+`browser.key`. All files must be private regular files (0400 or 0600),
+owned by the directory owner and readable by the service user. Mount the
+directory read-only; symlinks and arbitrary credential paths are rejected.
+A canonical HTTPS issuer has no trailing slash. Candidate builds
+require stateless TLS, read-only request-header mode using
+`x-ga4-native-google-token`, no external authentication configuration,
+no ambient credentials, and the shared quota policy above provisioned in
+the same verified PostgreSQL database as OAuth custody. Separate
+`GA4_MCP_QUOTA_*` connection settings are rejected in native mode; the
+operator's private DSN and exact database identity supply both connections.
+The internal
+header is injected by verified grant dispatch, not trusted from callers.
+The feature is not enabled by the default Docker build or release workflow.
+A packaged deployment with operator key
 provisioning, distributed admission, TLS and isolation must be qualified before
 any activation; security and release gates still apply.
 

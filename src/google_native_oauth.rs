@@ -325,9 +325,7 @@ pub async fn build_durable_native_browser_read_only_router(
         namespace,
     )?;
     login.custody = Some(custody);
-    let quota = crate::distributed_quota::PgQuota::from_env()
-        .await?
-        .ok_or_else(|| anyhow::anyhow!("durable native OAuth requires shared quota admission"))?;
+    let quota = crate::distributed_quota::PgQuota::connect_verified(database, expected).await?;
     build_native_browser_read_only_router_with_backend(
         server,
         settings,

@@ -29,6 +29,8 @@ mod hosted_scratchpad;
 pub mod http_config;
 pub mod http_runtime;
 mod mutations;
+#[cfg(feature = "native-oauth-candidate")]
+pub mod native_candidate;
 pub mod scratchpad;
 pub mod server;
 pub mod sql_safety;

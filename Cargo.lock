@@ -1213,6 +1213,7 @@ dependencies = [
  "reqwest",
  "ring",
  "rmcp",
+ "rustix 1.1.6",
  "rustls",
  "schemars 1.2.3",
  "serde",
