@@ -354,40 +354,58 @@ mod tests {
     #[cfg(unix)]
     #[test]
     fn custody_file_bounds_and_types_are_exact() {
+        use rustix::fs::{AtFlags, Mode, OFlags, fchmod, mkdirat, open, openat, symlinkat, unlinkat};
         use std::io::Write;
-        use std::os::unix::fs::{DirBuilderExt, OpenOptionsExt, PermissionsExt, symlink};
 
-        let root = std::env::temp_dir().join(format!("ga4-candidate-{}", uuid::Uuid::new_v4()));
-        std::fs::DirBuilder::new()
-            .mode(0o700)
-            .create(&root)
-            .unwrap();
-        let directory = File::open(&root).unwrap();
-        let path = root.join(CustodyFile::RefreshKey.name());
-        let mut file = std::fs::OpenOptions::new()
-            .write(true)
-            .create_new(true)
-            .mode(0o600)
-            .open(&path)
-            .unwrap();
+        // Use a fixed parent and an exclusive, private child. All fixture
+        // mutations are descriptor-relative, never derived from TMPDIR.
+        let parent = open(
+            "/tmp",
+            OFlags::RDONLY | OFlags::DIRECTORY | OFlags::NOFOLLOW | OFlags::CLOEXEC,
+            Mode::empty(),
+        )
+        .unwrap();
+        let name = format!("ga4-candidate-{}", uuid::Uuid::new_v4());
+        mkdirat(&parent, name.as_str(), Mode::from_bits_truncate(0o700)).unwrap();
+        let directory = File::from(
+            openat(
+                &parent,
+                name.as_str(),
+                OFlags::RDONLY | OFlags::DIRECTORY | OFlags::NOFOLLOW | OFlags::CLOEXEC,
+                Mode::empty(),
+            )
+            .unwrap(),
+        );
+        let key = CustodyFile::RefreshKey.name();
+        let mut file = File::from(
+            openat(
+                &directory,
+                key,
+                OFlags::WRONLY | OFlags::CREATE | OFlags::EXCL | OFlags::NOFOLLOW,
+                Mode::from_bits_truncate(0o600),
+            )
+            .unwrap(),
+        );
         file.write_all(&[7_u8; 32]).unwrap();
-        drop(file);
         let read = || read_key(&directory, CustodyFile::RefreshKey);
         assert_eq!(read().unwrap(), [7_u8; 32]);
-        std::fs::write(&path, [7_u8; 33]).unwrap();
+        file.set_len(33).unwrap();
         assert!(read().is_err());
-        std::fs::write(&path, [7_u8; 31]).unwrap();
+        file.set_len(31).unwrap();
         assert!(read().is_err());
-        std::fs::write(&path, [7_u8; 32]).unwrap();
-        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o644)).unwrap();
+        file.set_len(32).unwrap();
+        fchmod(&file, Mode::from_bits_truncate(0o644)).unwrap();
         assert!(read().is_err());
-        std::fs::remove_file(&path).unwrap();
+        drop(file);
+        unlinkat(&directory, key, AtFlags::empty()).unwrap();
         assert!(read().is_err());
-        symlink("/dev/null", &path).unwrap();
+        symlinkat("/dev/null", &directory, key).unwrap();
         assert!(read().is_err());
-        std::fs::remove_file(&path).unwrap();
-        std::fs::create_dir(&path).unwrap();
+        unlinkat(&directory, key, AtFlags::empty()).unwrap();
+        mkdirat(&directory, key, Mode::from_bits_truncate(0o700)).unwrap();
         assert!(read().is_err());
-        std::fs::remove_dir_all(&root).unwrap();
+        unlinkat(&directory, key, AtFlags::REMOVEDIR).unwrap();
+        drop(directory);
+        unlinkat(&parent, name.as_str(), AtFlags::REMOVEDIR).unwrap();
     }
 }
