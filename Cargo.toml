@@ -8,6 +8,10 @@ description = "Google Analytics 4 MCP server with read/report tools and local sc
 repository = "https://github.com/sednalabs/ga4-mcp"
 readme = "README.md"
 
+[features]
+# Qualification-only executable; disabled in release images.
+native-oauth-candidate = []
+
 [dependencies]
 anyhow = "1.0.103"
 async-trait = "0.1.92"

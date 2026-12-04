@@ -133,6 +133,10 @@ impl HttpAuthSettings {
 
 impl HttpSettings {
     pub fn from_env() -> Result<Self> {
+        Self::from_env_with_auth(HttpAuthSettings::from_env()?)
+    }
+
+    pub(crate) fn from_env_with_auth(auth: HttpAuthSettings) -> Result<Self> {
         let bind_addr = env_setting("GA4_MCP_BIND_ADDR", DEFAULT_BIND_ADDR)
             .parse::<SocketAddr>()
             .map_err(|err| anyhow!("invalid GA4_MCP_BIND_ADDR: {err}"))?;
@@ -175,7 +179,6 @@ impl HttpSettings {
                 "non-loopback HTTP exposure requires native TLS; set GA4_MCP_TLS_CERT_PATH and GA4_MCP_TLS_KEY_PATH"
             ));
         }
-        let auth = HttpAuthSettings::from_env()?;
         validate_public_exposure_auth_posture(allow_non_loopback, &auth)?;
         let stateless_http = env_flag("GA4_MCP_STATELESS_HTTP", false)?;
 

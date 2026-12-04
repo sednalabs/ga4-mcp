@@ -28,6 +28,8 @@ pub mod google_native_oauth;
 mod hosted_scratchpad;
 pub mod http_config;
 pub mod http_runtime;
+#[cfg(feature = "native-oauth-candidate")]
+pub mod native_candidate;
 mod mutations;
 pub mod scratchpad;
 pub mod server;
