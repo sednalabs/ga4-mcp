@@ -590,7 +590,9 @@ pub(crate) async fn dispatch_native_google_grant(
     // verified issuer/subject once, before any upstream credential exchange.
     // A separate quota middleware would try to consume the same witness twice.
     if let Some(quota) = &state.quota
-        && let Some(denial) = quota.admission_denial(&surface.issuer, &grant.subject).await
+        && let Some(denial) = quota
+            .admission_denial(&surface.issuer, &grant.subject)
+            .await
     {
         return denial;
     }
@@ -1311,38 +1313,39 @@ mod tests {
         }
         let quota_first = native_quota_fixture().await;
         assert!(quota_first.is_none() || custody.is_some());
-        let durable_replica = |server: AnalyticsMcp,
-                               pg: Arc<pg_refresh::PgRefreshStore>,
-                               quota: Option<Arc<crate::distributed_quota::PgQuota>>| {
-            let cluster = std::env::var("GA4_MCP_QUOTA_FIXTURE_CLUSTER_ID").unwrap();
-            let namespace = format!("ga4/browser-fixture/ga4_quota_fixture/{cluster}");
-            let (store, browser) = pg
-                .durable_backends(
-                    native_config.clone(),
-                    provider_client.clone(),
-                    &[8; 32],
-                    &[9; 32],
-                    namespace,
+        let durable_replica =
+            |server: AnalyticsMcp,
+             pg: Arc<pg_refresh::PgRefreshStore>,
+             quota: Option<Arc<crate::distributed_quota::PgQuota>>| {
+                let cluster = std::env::var("GA4_MCP_QUOTA_FIXTURE_CLUSTER_ID").unwrap();
+                let namespace = format!("ga4/browser-fixture/ga4_quota_fixture/{cluster}");
+                let (store, browser) = pg
+                    .durable_backends(
+                        native_config.clone(),
+                        provider_client.clone(),
+                        &[8; 32],
+                        &[9; 32],
+                        namespace,
+                    )
+                    .unwrap();
+                let login = GoogleNativeLogin {
+                    client: provider_client.clone(),
+                    callback: format!("{ISSUER}/oauth/provider/callback"),
+                    custody: Some(pg),
+                };
+                let origin = &jwks.as_ref().unwrap().0;
+                let app = build_native_browser_read_only_router_with_backend(
+                    server,
+                    &http_settings,
+                    store.clone(),
+                    login,
+                    &format!("{origin}/jwks"),
+                    Some(browser),
+                    quota,
                 )
                 .unwrap();
-            let login = GoogleNativeLogin {
-                client: provider_client.clone(),
-                callback: format!("{ISSUER}/oauth/provider/callback"),
-                custody: Some(pg),
+                (app, store)
             };
-            let origin = &jwks.as_ref().unwrap().0;
-            let app = build_native_browser_read_only_router_with_backend(
-                server,
-                &http_settings,
-                store.clone(),
-                login,
-                &format!("{origin}/jwks"),
-                Some(browser),
-                quota,
-            )
-            .unwrap();
-            (app, store)
-        };
         let (app, store): (Router, Arc<dyn NativeOAuthBackend<GoogleNativeCredentials>>) =
             if let Some(pg) = &custody {
                 durable_replica(server, pg.clone(), quota_first)
@@ -1833,7 +1836,11 @@ mod tests {
             );
             assert!(report(call(token_b)).await.to_string().contains("only-b"));
             assert_eq!(
-                call_on(second_endpoint, token_b).send().await.unwrap().status(),
+                call_on(second_endpoint, token_b)
+                    .send()
+                    .await
+                    .unwrap()
+                    .status(),
                 axum::http::StatusCode::TOO_MANY_REQUESTS
             );
             assert_eq!(calls.load(Ordering::SeqCst), 3);
