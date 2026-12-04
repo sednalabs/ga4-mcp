@@ -220,7 +220,11 @@ directory read-only; symlinks and arbitrary credential paths are rejected.
 A canonical HTTPS issuer has no trailing slash. Candidate builds
 require stateless TLS, read-only request-header mode using
 `x-ga4-native-google-token`, no external authentication configuration,
-no ambient credentials, and the shared quota policy above. The internal
+no ambient credentials, and the shared quota policy above provisioned in
+the same verified PostgreSQL database as OAuth custody. Separate
+`GA4_MCP_QUOTA_*` connection settings are rejected in native mode; the
+operator's private DSN and exact database identity supply both connections.
+The internal
 header is injected by verified grant dispatch, not trusted from callers.
 The feature is not enabled by the default Docker build or release workflow.
 A packaged deployment with operator key

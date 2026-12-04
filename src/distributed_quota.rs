@@ -65,6 +65,23 @@ impl PgQuota {
             .map_err(|_| anyhow!("invalid distributed quota connection configuration"))?;
         let expected = PgIdentityExpectation::new("ga4", "read-only-quota", cluster, database)
             .map_err(|_| anyhow!("invalid distributed quota target identity"))?;
+        Self::connect_config(&config, &expected, policy).await
+    }
+
+    // Native OAuth admission uses the same verified database identity and
+    // strict connection policy as grant and browser custody.
+    pub(crate) async fn connect_verified(
+        config: &PgConnectionConfig,
+        expected: &PgIdentityExpectation,
+    ) -> Result<Arc<Self>> {
+        Self::connect_config(config, expected, PgInsecureTlsPolicy::DisallowAll).await
+    }
+
+    async fn connect_config(
+        config: &PgConnectionConfig,
+        expected: &PgIdentityExpectation,
+        policy: PgInsecureTlsPolicy,
+    ) -> Result<Arc<Self>> {
         let client = tokio::time::timeout(Duration::from_secs(8), async {
             // The toolkit already spawns the I/O driver; dropping its join
             // handle detaches it. Client errors and timeouts fail closed.
@@ -76,7 +93,7 @@ impl PgQuota {
                 .batch_execute("SET statement_timeout = '2500ms'; SET lock_timeout = '2000ms'")
                 .await
                 .map_err(|_| anyhow!("distributed quota session configuration failed"))?;
-            verify_postgres_identity(&client, &expected)
+            verify_postgres_identity(&client, expected)
                 .await
                 .map_err(|_| anyhow!("distributed quota target identity verification failed"))?;
             Ok::<_, anyhow::Error>(client)

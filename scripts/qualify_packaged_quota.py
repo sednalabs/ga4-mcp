@@ -8,7 +8,7 @@ database. No production trust or test-only provider seam is required.
 import base64
 import hashlib
 import sys
-from urllib.parse import urlsplit
+from urllib.parse import parse_qs, urlencode, urlsplit
 from concurrent.futures import ThreadPoolExecutor
 import glob
 import http.client
@@ -47,7 +47,15 @@ def b64(raw):
     return base64.urlsafe_b64encode(raw).rstrip(b"=").decode()
 
 
-def main(root, hosted=False):
+def main(root, hosted=False, native=False):
+    assert not (hosted and native)
+    provider_mode = hosted or native
+    native_issuer = RESOURCE.rsplit("/mcp", 1)[0]
+    google_issuer = "https://accounts.google.com"
+    provider_client = "fixture.apps.googleusercontent.com"
+    google_scope = "openid https://www.googleapis.com/auth/analytics.readonly"
+    google_hosts = ("accounts.google.com", "oauth2.googleapis.com", "www.googleapis.com",
+                    "analyticsadmin.googleapis.com", "analyticsdata.googleapis.com")
     root = Path(root)
     root.chmod(0o755)
     containers = []
@@ -96,7 +104,9 @@ def main(root, hosted=False):
             f"extendedKeyUsage=serverAuth\n"
             f"subjectAltName=DNS:{RESOURCE_HOST},DNS:{ISSUER_HOST},IP:{gateway}"
             + (",DNS:openidconnect.googleapis.com,DNS:analyticsadmin.googleapis.com,"
-               "DNS:analyticsdata.googleapis.com" if hosted else "") + "\n"
+               "DNS:analyticsdata.googleapis.com" if hosted else "")
+            + ("," + ",".join("DNS:" + host for host in google_hosts) if native else "")
+            + "\n"
         )
         run("openssl", "x509", "-req", "-in", str(csr), "-CA", str(ca),
             "-CAkey", str(ca_key), "-CAcreateserial", "-days", "1",
@@ -122,6 +132,24 @@ def main(root, hosted=False):
                       "Bearer fixture-google-a-rotated": ("google-a", "only-a"),
                       "Bearer fixture-google-b": ("google-b", "only-b")}
 
+        refresh_authorities = {}
+        refresh_lock = threading.Lock()
+
+        def provider_id_token(mode, nonce):
+            now = int(time.time())
+            claims = {"iss": "https://wrong.fixture.test" if mode == "wrong-issuer" else google_issuer,
+                      "aud": "wrong-client" if mode == "wrong-audience" else provider_client,
+                      "sub": "google-b" if mode == "b" else "google-a",
+                      "nonce": "wrong-nonce" if mode == "wrong-nonce" else nonce,
+                      "iat": now, "exp": now + 120}
+            unsigned = ".".join(b64(json.dumps(part).encode()) for part in
+                                ({"alg": "RS256", "kid": "fixture"}, claims))
+            signature = run("openssl", "dgst", "-sha256", "-sign", str(signing),
+                            data=unsigned.encode())
+            if mode == "bad-signature":
+                signature = bytes([signature[0] ^ 1]) + signature[1:]
+            return unsigned + "." + b64(signature)
+
         class Issuer(http.server.BaseHTTPRequestHandler):
             def log_message(self, *args):
                 pass
@@ -144,7 +172,8 @@ def main(root, hosted=False):
                     else:
                         self.send_error(404)
                         return
-                elif self.path == "/jwks":
+                elif self.path == "/jwks" or (
+                        native and host == "www.googleapis.com" and self.path == "/oauth2/v3/certs"):
                     payload = jwks
                 elif self.path in ("/.well-known/openid-configuration",
                                    "/.well-known/oauth-authorization-server"):
@@ -162,8 +191,49 @@ def main(root, hosted=False):
                 self.send_json(payload)
 
             def do_POST(self):
+                host = self.headers.get("Host", "").split(":", 1)[0]
+                if native and host == "oauth2.googleapis.com" and self.path == "/token":
+                    try:
+                        size = int(self.headers.get("Content-Length", "0"))
+                        assert 0 < size <= 65536
+                        form = {key: values[0] for key, values in
+                                parse_qs(self.rfile.read(size).decode(), strict_parsing=True).items()}
+                        grant = form["grant_type"]
+                        auth = "Basic " + base64.b64encode(
+                            (provider_client + ":fixture-only").encode()).decode()
+                        assert (self.headers.get("Authorization") == auth or
+                                (form.get("client_id") == provider_client and
+                                 form.get("client_secret") == "fixture-only"))
+                        if grant == "authorization_code":
+                            mode, nonce, challenge = form["code"].split(":")
+                            assert form["redirect_uri"] == native_issuer + "/oauth/provider/callback"
+                            assert b64(hashlib.sha256(form["code_verifier"].encode()).digest()) == challenge
+                            identity = "b" if mode == "b" else "a"
+                            refresh = "fixture-refresh-" + secrets.token_hex(24)
+                            with refresh_lock:
+                                refresh_authorities[refresh] = identity
+                            scope = google_scope + (" https://www.googleapis.com/auth/analytics.edit"
+                                                    if mode == "wrong-scope" else "")
+                            payload = {"access_token": "fixture-initial-access", "refresh_token": refresh,
+                                       "expires_in": 300, "scope": scope, "token_type": "Bearer",
+                                       "id_token": provider_id_token(mode, nonce)}
+                        elif grant == "refresh_token":
+                            with refresh_lock:
+                                identity = refresh_authorities.pop(form["refresh_token"])
+                                refresh = "fixture-refresh-" + secrets.token_hex(24)
+                                refresh_authorities[refresh] = identity
+                            payload = {"access_token": "fixture-google-" + identity,
+                                       "refresh_token": refresh, "expires_in": 300,
+                                       "scope": google_scope, "token_type": "Bearer"}
+                        else:
+                            raise ValueError("unexpected grant")
+                    except (AssertionError, KeyError, ValueError, UnicodeError):
+                        self.send_error(400)
+                        return
+                    self.send_json(payload)
+                    return
                 identity = identities.get(self.headers.get("Authorization"))
-                if (not hosted or self.headers.get("Host", "").split(":", 1)[0]
+                if (not provider_mode or self.headers.get("Host", "").split(":", 1)[0]
                         != "analyticsdata.googleapis.com" or identity is None
                         or self.path != "/v1beta/properties/42:runReport"
                         or self.headers.get("x-goog-user-project") != "operator-fixture"):
@@ -203,7 +273,7 @@ def main(root, hosted=False):
 
         # Hosted mode uses fixed Google HTTPS origins; CI invokes this with sudo -n.
         # Fail rather than silently moving to a different port if binding fails.
-        issuer_server = http.server.ThreadingHTTPServer((gateway, 443 if hosted else 0), Issuer)
+        issuer_server = http.server.ThreadingHTTPServer((gateway, 443 if provider_mode else 0), Issuer)
         issuer = f"https://{ISSUER_HOST}:{issuer_server.server_port}"
         tls = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
         tls.load_cert_chain(cert, key)
@@ -259,6 +329,15 @@ def main(root, hosted=False):
             psql("INSERT INTO ga4_mcp_quota.scratchpad_policy "
                  "(shards,max_global,max_per_principal,ttl_seconds) VALUES (2,4,1,60);",
                  DATABASE)
+        elif native:
+            psql("CREATE ROLE ga4_mcp_oauth_runtime NOLOGIN; "
+                 "GRANT ga4_mcp_oauth_runtime TO fixture_runtime;")
+            psql(Path("deploy/postgres/ga4-native-oauth-custody.sql").read_text(), DATABASE)
+            psql(Path("deploy/postgres/ga4-native-oauth-browser-custody.sql").read_text(), DATABASE)
+            psql("INSERT INTO ga4_mcp_quota.policy (max_global,max_per_principal) VALUES (100,30); "
+                 "INSERT INTO ga4_mcp_oauth.policy (max_grants) VALUES (16); "
+                 "INSERT INTO ga4_mcp_oauth.native_state DEFAULT VALUES; "
+                 "INSERT INTO ga4_mcp_oauth.browser_state DEFAULT VALUES;", DATABASE)
         else:
             psql("INSERT INTO ga4_mcp_quota.policy (max_global,max_per_principal) VALUES (3,2);",
                  DATABASE)
@@ -282,7 +361,8 @@ def main(root, hosted=False):
             if token:
                 headers["Authorization"] = "Bearer " + token
             if google is not None:
-                headers["x-ga4-google-authorization"] = google
+                headers["x-ga4-native-google-token" if native else
+                        "x-ga4-google-authorization"] = google
             if body:
                 headers.update({"Content-Type": "application/json",
                                 "MCP-Protocol-Version": "2026-07-28",
@@ -305,6 +385,9 @@ def main(root, hosted=False):
                 return response.status, payload
             finally:
                 conn.close()
+
+        custody_keys = {name: secrets.token_bytes(32) for name in
+                        ("refresh.key", "authorization.key", "browser.key")}
 
         def start(cluster_id=cluster, expect_failure=None, shard=None, image=IMAGE):
             variables = {
@@ -330,6 +413,37 @@ def main(root, hosted=False):
                     "--add-host", f"{ISSUER_HOST}:{gateway}", "--read-only",
                     "--cap-drop=ALL", "--security-opt=no-new-privileges",
                     "--tmpfs", "/tmp:rw,nosuid,nodev,size=64m"]
+            if native:
+                for name in list(variables):
+                    if name.startswith(("GA4_MCP_AUTH_", "GA4_MCP_QUOTA_")):
+                        del variables[name]
+                variables.update({
+                    "GOOGLE_ANALYTICS_MCP_UPSTREAM_TOKEN_HEADER": "x-ga4-native-google-token",
+                    "GOOGLE_ANALYTICS_MCP_QUOTA_PROJECT": "operator-fixture",
+                    "GA4_MCP_NATIVE_OAUTH_CANDIDATE_CONFIG": "/run/ga4-native-oauth/config.json",
+                })
+                custody = root / ("native-custody-" + secrets.token_hex(6))
+                custody.mkdir(mode=0o700)
+                client = {"web": {"client_id": provider_client, "client_secret": "fixture-only",
+                                  "auth_uri": google_issuer + "/o/oauth2/v2/auth",
+                                  "token_uri": "https://oauth2.googleapis.com/token",
+                                  "redirect_uris": [native_issuer + "/oauth/provider/callback"]}}
+                registration = {"issuer": native_issuer, "clients": [
+                    {"client_id": "fixture-client",
+                     "redirect_uris": ["http://127.0.0.1:5555/callback"]}],
+                    "cluster_id": cluster_id, "database": DATABASE,
+                    "environment": "fixture", "deployment": "native-oauth-custody"}
+                files = {**custody_keys, "config.json": json.dumps(registration).encode(),
+                         "google-client.json": json.dumps(client).encode(),
+                         "database-dsn": dsn.encode()}
+                for name, value in files.items():
+                    file = custody / name
+                    file.write_bytes(value)
+                    file.chmod(0o600)
+                run("sudo", "-n", "chown", "-R", "10001:10001", str(custody))
+                args += ["-v", f"{custody}:/run/ga4-native-oauth:ro"]
+                for host in google_hosts:
+                    args += ["--add-host", f"{host}:{gateway}"]
             if shard is not None:
                 assert hosted
                 variables.update({
@@ -376,6 +490,164 @@ def main(root, hosted=False):
             # Output only service diagnostics, never the generated credentials.
             print(logs.stderr.decode(errors="replace")[-3000:])
             raise AssertionError("packaged TLS/quota replica did not become ready")
+
+        if native:
+            # No production activation: the identical release image must
+            # reject native configuration. Only the disposable candidate runs.
+            denied, _ = start(expect_failure="native OAuth candidate is not included")
+            remove_container(denied)
+            candidate = "ga4-mcp:native-qualification"
+            denied, _ = start(cluster_id="1", image=candidate,
+                              expect_failure="native candidate durable startup denied")
+            remove_container(denied)
+            a, ip_a = start(image=candidate)
+            b, ip_b = start(image=candidate)
+            assert ip_a != ip_b
+            assert psql("SELECT count(*) FROM pg_stat_ssl s JOIN pg_stat_activity a "
+                        "USING (pid) WHERE s.ssl AND a.usename='fixture_runtime';") == "4"
+            verifier = "dBjftJeZ4CVP-mB92K27uhbUJU1p1r_wW1gFWFOEjXk"
+            challenge = b64(hashlib.sha256(verifier.encode()).digest())
+            redirect = "http://127.0.0.1:5555/callback"
+
+            def browser(ip, path, query=None, form=None, cookie=None, origin=None):
+                conn = http.client.HTTPSConnection(RESOURCE_HOST, 9420, timeout=15, context=context)
+                conn._create_connection = lambda address, timeout, source_address: (
+                    socket.create_connection((ip, 9420), timeout, source_address))
+                headers = {"Connection": "close"}
+                if cookie:
+                    headers["Cookie"] = cookie
+                if origin:
+                    headers["Origin"] = origin
+                if form is not None:
+                    headers["Content-Type"] = "application/x-www-form-urlencoded"
+                try:
+                    conn.request("POST" if form is not None else "GET",
+                                 path + ("?" + urlencode(query) if query else ""),
+                                 urlencode(form).encode() if form is not None else None,
+                                 headers)
+                    response = conn.getresponse()
+                    return response.status, response.getheaders(), response.read()
+                finally:
+                    conn.close()
+
+            def header(headers, name):
+                return next(value for key, value in headers if key.lower() == name.lower())
+
+            def fields(url):
+                return {key: values[0] for key, values in parse_qs(urlsplit(url).query).items()}
+
+            status, _, data = browser(ip_a, "/.well-known/oauth-authorization-server")
+            assert status == 200 and json.loads(data)["issuer"] == native_issuer
+            status, _, data = browser(ip_b, "/.well-known/oauth-protected-resource/mcp")
+            assert status == 200 and json.loads(data)["resource"] == RESOURCE
+            codes = {}
+            for mode in ("wrong-issuer", "wrong-audience", "wrong-nonce", "bad-signature",
+                         "wrong-scope", "a", "b"):
+                status, headers, _ = browser(ip_a, "/oauth/authorize", query={
+                    "response_type": "code", "client_id": "fixture-client",
+                    "redirect_uri": redirect, "resource": RESOURCE, "state": mode,
+                    "scope": "ga4:read", "code_challenge": challenge,
+                    "code_challenge_method": "S256"})
+                assert 300 <= status < 400
+                location = header(headers, "Location")
+                assert urlsplit(location).hostname == "accounts.google.com"
+                params = fields(location)
+                cookie = header(headers, "Set-Cookie").split(";", 1)[0]
+                callback = {"state": params["state"], "iss": google_issuer,
+                            "code": ":".join((mode, params["nonce"], params["code_challenge"]))}
+                status, headers, page = browser(ip_b, "/oauth/provider/callback",
+                                                query=callback, cookie=cookie)
+                if mode not in ("a", "b", "wrong-scope"):
+                    assert not 200 <= status < 400, mode
+                    continue
+                if mode == "wrong-scope" and status != 200:
+                    assert not 200 <= status < 400
+                    continue
+                assert status == 200
+                consent = next(value.split(";", 1)[0] for key, value in headers
+                               if key.lower() == "set-cookie" and value.startswith("__Host-mcp-consent-"))
+                handle = page.decode().split('name="handle" value="', 1)[1].split('"', 1)[0]
+                decision = {"handle": handle, "decision": "approve"}
+                status, headers, _ = browser(ip_a, "/oauth/consent", form=decision,
+                                              cookie=consent, origin=native_issuer)
+                if mode == "wrong-scope":
+                    assert not 200 <= status < 400
+                    continue
+                assert 300 <= status < 400
+                result = fields(header(headers, "Location"))
+                assert result["state"] == mode
+                codes[mode] = result["code"]
+                assert not 200 <= browser(ip_b, "/oauth/consent", form=decision,
+                                           cookie=consent, origin=native_issuer)[0] < 400
+                assert not 200 <= browser(ip_a, "/oauth/provider/callback", query=callback,
+                                           cookie=cookie)[0] < 400
+
+            # Replace the authorizing process before code redemption.
+            remove_container(a)
+            c, ip_c = start(image=candidate)
+            grants = {}
+            for mode, ip in (("a", ip_c), ("b", ip_b)):
+                status, headers, data = browser(ip, "/oauth/token", form={
+                    "grant_type": "authorization_code", "client_id": "fixture-client",
+                    "redirect_uri": redirect, "resource": RESOURCE, "code": codes[mode],
+                    "code_verifier": verifier})
+                assert status == 200 and header(headers, "Cache-Control") == "no-store"
+                grants[mode] = json.loads(data)
+                assert grants[mode]["scope"] == "ga4:read"
+            meta = {"io.modelcontextprotocol/protocolVersion": "2026-07-28",
+                    "io.modelcontextprotocol/clientInfo": {"name": "packaged-native", "version": "1"},
+                    "io.modelcontextprotocol/clientCapabilities": {}}
+            report = {"jsonrpc": "2.0", "id": 2, "method": "tools/call", "params": {
+                "_meta": meta, "name": "run_report", "arguments": {
+                    "property_id": "42", "date_ranges": [
+                        {"start_date": "2026-01-01", "end_date": "2026-01-01"}],
+                    "dimensions": ["country"], "metrics": ["activeUsers"], "limit": 1}}}
+
+            def verify_report(ip, token, marker):
+                status, payload = request(ip, "/mcp", report, token)
+                assert status == 200, f"native report HTTP {status}"
+                value = payload["result"]["structuredContent"]
+                assert value["ok"] and marker in json.dumps(value)
+                assert ("only-b" if marker == "only-a" else "only-a") not in json.dumps(value)
+
+            token_a, token_b = (grants[mode]["access_token"] for mode in ("a", "b"))
+            verify_report(ip_c, token_a, "only-a")
+            # The provider invalidates each rotated upstream refresh token.
+            # The second process must recover the new token from shared custody.
+            verify_report(ip_b, token_a, "only-a")
+            verify_report(ip_b, token_b, "only-b")
+            assert request(ip_c, "/mcp", report, token_a, "fixture-google-b")[0] == 401
+            assert request(ip_b, "/mcp", report, "fixture-google-b")[0] == 401
+            status, _, data = browser(ip_b, "/oauth/token", form={
+                "grant_type": "refresh_token", "client_id": "fixture-client",
+                "resource": RESOURCE, "refresh_token": grants["a"]["refresh_token"]})
+            assert status == 200
+            rotated = json.loads(data)["access_token"]
+            assert rotated != token_a
+            verify_report(ip_c, rotated, "only-a")
+            status, _, _ = browser(ip_b, "/oauth/revoke", form={
+                "client_id": "fixture-client", "token": rotated})
+            assert 200 <= status < 300
+            assert request(ip_c, "/mcp", report, rotated)[0] == 401
+            assert request(ip_b, "/mcp", report, token_a)[0] == 401
+            verify_report(ip_c, token_b, "only-b")
+            # Operator changes policy only in the disposable fixture.
+            psql("DELETE FROM ga4_mcp_quota.principal_usage; "
+                 "UPDATE ga4_mcp_quota.policy SET window_index = -1, used = 0, "
+                 "max_global = 1, max_per_principal = 1;", DATABASE)
+            elapsed = int(psql("SELECT floor(extract(epoch FROM clock_timestamp()))::bigint % 60;"))
+            if elapsed > 30:
+                time.sleep(61 - elapsed)
+            verify_report(ip_b, token_b, "only-b")
+            assert request(ip_c, "/mcp", report, token_b)[0] == 429
+            pg_ctl("-w", "-m", "fast", "stop")
+            pg_started = False
+            assert request(ip_b, "/health")[0] == 503
+            assert request(ip_c, "/mcp", report, token_b)[0] in (401, 503)
+            print("Qualified packaged native OAuth: release denial, TLS custody, signed browser "
+                  "PKCE and consent, independent replicas, restart, provider and MCP rotation, "
+                  "revocation, identity isolation, shared quota and outage")
+            return
 
         if hosted:
             # First prove the unmodified release image still refuses activation.
@@ -534,7 +806,7 @@ def main(root, hosted=False):
 
 
 if __name__ == "__main__":
-    if sys.argv[1:] not in ([], ["--hosted"]):
-        sys.exit("Usage: qualify_packaged_quota.py [--hosted] (hosted requires port 443)")
+    if sys.argv[1:] not in ([], ["--hosted"], ["--native"]):
+        sys.exit("Usage: qualify_packaged_quota.py [--hosted|--native] (candidate modes require port 443)")
     with tempfile.TemporaryDirectory(prefix="ga4-packaged-fixture-") as directory:
-        main(directory, hosted=sys.argv[1:] == ["--hosted"])
+        main(directory, hosted=sys.argv[1:] == ["--hosted"], native=sys.argv[1:] == ["--native"])

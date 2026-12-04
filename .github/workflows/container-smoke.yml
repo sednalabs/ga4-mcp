@@ -13,6 +13,8 @@ on:
       - scripts/qualify_packaged_quota.py
       - deploy/postgres/ga4-read-quota.sql
       - deploy/postgres/ga4-scratchpad-shards.sql
+      - deploy/postgres/ga4-native-oauth-custody.sql
+      - deploy/postgres/ga4-native-oauth-browser-custody.sql
       - .dockerignore
       - docs/container.md
       - .github/workflows/container-smoke.yml
@@ -30,6 +32,8 @@ on:
       - scripts/qualify_packaged_quota.py
       - deploy/postgres/ga4-read-quota.sql
       - deploy/postgres/ga4-scratchpad-shards.sql
+      - deploy/postgres/ga4-native-oauth-custody.sql
+      - deploy/postgres/ga4-native-oauth-browser-custody.sql
       - docs/container.md
       - .github/workflows/container-smoke.yml
   workflow_dispatch:
@@ -222,3 +226,23 @@ jobs:
           # The synthetic HTTPS provider needs port 443 on the isolated bridge.
           # Never publish or export the counterfactual image.
           sudo -n python3 scripts/qualify_packaged_quota.py --hosted
+
+      - name: Qualify packaged native OAuth candidate without enabling release image
+        run: |
+          set -eu
+          python3 -m py_compile scripts/qualify_packaged_quota.py
+          context="$(mktemp -d)"
+          trap 'rm -rf "$context"; docker image rm ga4-mcp:native-qualification >/dev/null 2>&1 || true' EXIT
+          git archive HEAD | tar -x -C "$context"
+          python3 - "$context/Dockerfile" <<'PY'
+          from pathlib import Path
+          import sys
+          path = Path(sys.argv[1])
+          source = path.read_text()
+          build = "cargo build --locked --release --bins"
+          assert source.count(build) == 1
+          path.write_text(source.replace(build, build + " --features native-oauth-candidate"))
+          PY
+          docker build --progress=plain -t ga4-mcp:native-qualification "$context"
+          # Internal bridge and synthetic HTTPS provider only; no live credentials.
+          sudo -n python3 scripts/qualify_packaged_quota.py --native

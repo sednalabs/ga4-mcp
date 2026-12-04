@@ -2,8 +2,8 @@
 
 use std::collections::BTreeSet;
 use std::ffi::OsString;
-use std::io::Read;
 use std::fs::File;
+use std::io::Read;
 use std::time::Duration;
 
 use anyhow::{Result, anyhow, bail};
@@ -221,10 +221,19 @@ impl Candidate {
         {
             bail!("native candidate forbids ambient and shared Google credentials");
         }
-        if std::env::vars_os()
-            .any(|(name, _)| name.to_string_lossy().starts_with("GA4_MCP_AUTH_"))
+        if std::env::vars_os().any(|(name, _)| name.to_string_lossy().starts_with("GA4_MCP_AUTH_"))
         {
             bail!("native candidate conflicts with external authentication configuration");
+        }
+        if [
+            "GA4_MCP_QUOTA_DSN",
+            "GA4_MCP_QUOTA_CLUSTER_ID",
+            "GA4_MCP_QUOTA_DATABASE",
+        ]
+        .iter()
+        .any(|name| std::env::var_os(name).is_some())
+        {
+            bail!("native candidate quota uses the verified custody database only");
         }
         let config = self.config()?;
         let scopes = vec!["ga4:read".to_owned()];
