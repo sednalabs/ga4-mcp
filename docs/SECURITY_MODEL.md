@@ -168,12 +168,42 @@ qualification is required before claiming production horizontal scaling.
 The native authorization-code/PKCE, consent, signed Google OIDC callback and
 per-grant provider refresh flow is exercised through a contained read-only
 router, including independently authenticated MCP SDK clients. The production
-HTTP entrypoint does not invoke that constructor. Native grants, pending
-browser state and upstream refresh custody remain process-local; restart and
-cross-replica revocation/rotation are not qualified. No native production
-activation, credential fallback or elevated scope is implied. Continue using
-the documented external inbound authentication modes with separate Google
-request credentials for hosted read-only deployments.
+HTTP entrypoint does not invoke that constructor. The contained durable
+constructor uses independently verified PostgreSQL connections and separate
+encrypted refresh, native authorization and browser custody. The signed
+browser fixture exercises a callback on a second router, replacement of the
+initiating router after consent, real RMCP client dispatch, and revocation
+from another router. This is offline qualification, not production rollout.
+No credential fallback or elevated scope is implied. Continue using the
+documented external inbound authentication modes with separate Google request
+credentials for hosted read-only deployments.
+
+### Contained durable custody provisioning
+
+For an isolated qualification environment only, provision the two SQL files
+`deploy/postgres/ga4-native-oauth-custody.sql` and
+`deploy/postgres/ga4-native-oauth-browser-custody.sql`, in that order, as the
+schema owner. Insert the operator-owned singleton `policy` row with an
+explicit bounded `max_grants` (1–4096), and initial singleton `native_state`
+and `browser_state` rows. Never reset or recreate populated state to recover
+from an outage. Grant the `ga4_mcp_oauth_runtime` NOLOGIN group only to dedicated
+non-owner, non-superuser replica login roles; do not grant direct table access.
+
+The contained `build_durable_native_browser_read_only_router` constructor
+requires a verified PostgreSQL connection and expected environment, deployment,
+database and cluster identity, plus three distinct 32-byte secret keys for
+refresh, authorization and browser custody. Provision cryptographically random
+keys via the operator's secret manager; use the same respective keys and
+identity on all replicas. Never commit, log or pass keys on a command line.
+Do not replace keys in place: existing encrypted state would become unreadable.
+There is no qualified online key migration or production provisioning path.
+Database failure, identity mismatch and invalid custody deny rather than
+fall back to process-local grants. The read-only scope and separate upstream
+Google credentials remain mandatory.
+
+Production mounting remains disabled. A packaged deployment with operator key
+provisioning, distributed admission, TLS and isolation must be qualified before
+any activation; security and release gates still apply.
 
 ## Elevated audit profile
 
@@ -286,8 +316,9 @@ configured policy is unavailable. A failed persistent connection requires
 a process restart, which does not reset database counters. No local fallback
 is allowed.
 
-This does not distribute scratchpad contents or native OAuth grants, and does
-not establish upstream Google account identity. Both existing activation
-gates remain unchanged. The hosted offline fixture uses isolated PostgreSQL,
+This quota mechanism does not distribute scratchpad contents or itself
+establish upstream Google account identity. The separate contained native
+OAuth constructor provides durable grant custody as described above. Both
+existing activation gates remain unchanged. The hosted offline fixture uses isolated PostgreSQL,
 two independent TLS routers, a fresh connection and a separate test process;
 it does not contact Google or activate a production deployment.
