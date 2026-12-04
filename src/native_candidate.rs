@@ -354,7 +354,9 @@ mod tests {
     #[cfg(unix)]
     #[test]
     fn custody_file_bounds_and_types_are_exact() {
-        use rustix::fs::{AtFlags, Mode, OFlags, fchmod, mkdirat, open, openat, symlinkat, unlinkat};
+        use rustix::fs::{
+            AtFlags, Mode, OFlags, fchmod, mkdirat, open, openat, symlinkat, unlinkat,
+        };
         use std::io::Write;
 
         // Use a fixed parent and an exclusive, private child. All fixture
