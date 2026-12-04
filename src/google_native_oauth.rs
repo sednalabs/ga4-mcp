@@ -308,8 +308,8 @@ pub async fn build_durable_native_browser_read_only_router(
     }
     let callback = reqwest::Url::parse(&config.issuer)?.join("/oauth/provider/callback")?;
     let mut login = GoogleNativeLogin::from_client_json(client_json, callback.as_str())?;
-    let custody = pg_refresh::PgRefreshStore::connect_verified(database, expected, keys.refresh)
-        .await?;
+    let custody =
+        pg_refresh::PgRefreshStore::connect_verified(database, expected, keys.refresh).await?;
     let namespace = serde_json::to_string(&(
         "ga4/native-oauth",
         expected.environment(),
@@ -1895,7 +1895,10 @@ mod tests {
         let rotated_access = rotated["access_token"].as_str().unwrap();
         assert_ne!(rotated_access, a.access_token.expose_secret());
         let revoked = browser_http
-            .post(format!("{}/oauth/revoke", second_endpoint.strip_suffix("/mcp").unwrap()))
+            .post(format!(
+                "{}/oauth/revoke",
+                second_endpoint.strip_suffix("/mcp").unwrap()
+            ))
             .form(&[("client_id", "fixture-client"), ("token", rotated_access)])
             .send()
             .await

@@ -125,13 +125,10 @@ impl NativeStateRepository for PgNativeStateRepository {
         } else {
             "SELECT * FROM ga4_mcp_oauth.load_native_state()"
         };
-        let row = tokio::time::timeout(
-            QUERY_TIMEOUT,
-            self.refresh.client.query_one(query, &[]),
-        )
-        .await
-        .map_err(unavailable)?
-        .map_err(unavailable)?;
+        let row = tokio::time::timeout(QUERY_TIMEOUT, self.refresh.client.query_one(query, &[]))
+            .await
+            .map_err(unavailable)?
+            .map_err(unavailable)?;
         let revision: i64 = row.try_get(0).map_err(unavailable)?;
         let clock: i64 = row.try_get(1).map_err(unavailable)?;
         let sealed: Option<Vec<u8>> = row.try_get(2).map_err(unavailable)?;

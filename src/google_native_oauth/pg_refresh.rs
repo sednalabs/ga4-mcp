@@ -160,7 +160,11 @@ impl PgRefreshStore {
         namespace: String,
     ) -> Result<
         (
-            Arc<dyn mcp_toolkit_auth::native_oauth::NativeOAuthBackend<super::GoogleNativeCredentials>>,
+            Arc<
+                dyn mcp_toolkit_auth::native_oauth::NativeOAuthBackend<
+                        super::GoogleNativeCredentials,
+                    >,
+            >,
             Arc<dyn mcp_toolkit_auth::native_oauth::durable::NativeStateRepository>,
         ),
         NativeOAuthError,
