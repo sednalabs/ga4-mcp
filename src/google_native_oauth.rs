@@ -1775,14 +1775,14 @@ mod tests {
             assert_eq!(payload["ok"], true, "{result}");
             payload["data"].clone()
         }
-        let (first, second) = tokio::join!(
+        let (first, second_report) = tokio::join!(
             report(call(a.access_token.expose_secret())),
             report(call_on(second_endpoint, b.access_token.expose_secret()))
         );
         assert!(first.to_string().contains("only-a"));
         assert!(!first.to_string().contains("only-b"));
-        assert!(second.to_string().contains("only-b"));
-        assert!(!second.to_string().contains("only-a"));
+        assert!(second_report.to_string().contains("only-b"));
+        assert!(!second_report.to_string().contains("only-a"));
         // Use the actual pinned RMCP client, rather than hand-crafted JSON,
         // against the same OAuth-issued credentials and joined HTTP router.
         async fn sdk_report(endpoint: &str, bearer: &str) -> Value {
