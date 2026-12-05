@@ -65,13 +65,11 @@ fn query_count(
         .default_execution_hooks()
         .with_interrupt_poll_interval(Duration::from_millis(1));
     manager.run_guarded(session_id, sql, hooks, |conn| {
-        let mut stmt = conn.prepare(sql).map_err(|err| {
-            ScratchpadError::ScratchpadEngine(format!("failed to prepare count query: {err}"))
+        let result = conn.query(sql, &[]).map_err(|err| {
+            ScratchpadError::ScratchpadEngine(format!("failed to execute count query: {err}"))
         })?;
-        stmt.query_row([], |row| row.get::<_, i64>(0))
-            .map_err(|err| {
-                ScratchpadError::ScratchpadEngine(format!("failed to execute count query: {err}"))
-            })
+        result.rows.first().and_then(|row| row.first()).and_then(Value::as_i64)
+            .ok_or_else(|| ScratchpadError::ScratchpadEngine("invalid count result".into()))
     })
 }
 
