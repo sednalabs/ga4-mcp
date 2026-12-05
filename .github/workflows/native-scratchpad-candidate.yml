@@ -1,0 +1,54 @@
+name: Native scratchpad consumer qualification
+
+on:
+  pull_request:
+    paths:
+      - Cargo.toml
+      - Cargo.lock
+      - src/tools.rs
+      - tests/scratchpad_integration_load.rs
+      - .github/workflows/native-scratchpad-candidate.yml
+
+permissions:
+  contents: read
+
+jobs:
+  qualify:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          persist-credentials: false
+      - name: Resolve candidate lock from the current committed seed
+        shell: bash
+        run: |
+          set -euo pipefail
+          rustup toolchain install 1.100.0 --profile minimal --component rustfmt
+          cargo +1.100.0 metadata --format-version 1 > "$RUNNER_TEMP/native-scratchpad-metadata.json"
+          git diff -- Cargo.lock
+          python3 - <<'PY'
+          import subprocess
+          import tomllib
+          from pathlib import Path
+          lock = tomllib.loads(Path("Cargo.lock").read_text())
+          original = tomllib.loads(subprocess.check_output(["git", "show", "HEAD:Cargo.lock"], text=True))
+          names = {p["name"] for p in lock["package"]}
+          assert not {n for n in names if n == "duckdb" or n == "arrow" or n.startswith("arrow-")}
+          def engine(data):
+              return [(p["version"], p["checksum"]) for p in data["package"] if p["name"] == "libduckdb-sys"]
+          assert len(engine(lock)) == 1 and engine(lock) == engine(original)
+          print("GA4 candidate has no high-level DuckDB or Rust Arrow; engine unchanged")
+          PY
+      - name: Compile and run offline scratchpad regression tests
+        run: |
+          cargo +1.100.0 test --locked --lib native_projection -- --nocapture
+          cargo +1.100.0 test --locked --test scratchpad_integration_load -- --nocapture
+      - name: Check source formatting and report exact lock delta
+        if: always()
+        run: |
+          git diff -- Cargo.lock
+          cargo +1.100.0 fmt --all --check
+      - name: Require committed lockfile
+        if: always()
+        run: git diff --exit-code -- Cargo.lock
