@@ -31,6 +31,21 @@ async fn run() -> Result<()> {
 
     let cli = Cli::parse();
     let settings = Settings::from_cli(cli)?;
+    let candidate_path = std::env::var_os("GA4_MCP_NATIVE_OAUTH_CANDIDATE_CONFIG");
+    #[cfg(not(feature = "native-oauth-candidate"))]
+    if candidate_path.is_some() {
+        anyhow::bail!("native OAuth candidate is not included in this executable");
+    }
+    #[cfg(feature = "native-oauth-candidate")]
+    let candidate = candidate_path
+        .map(ga4_mcp::native_candidate::Candidate::load)
+        .transpose()?;
+    #[cfg(feature = "native-oauth-candidate")]
+    let http_settings = match &candidate {
+        Some(candidate) => candidate.http_settings(&settings)?,
+        None => HttpSettings::from_env()?,
+    };
+    #[cfg(not(feature = "native-oauth-candidate"))]
     let http_settings = HttpSettings::from_env()?;
     let client = Arc::new(AnalyticsApiClient::from_settings(&settings).await?);
 
@@ -56,6 +71,10 @@ async fn run() -> Result<()> {
         settings.upstream_token_source,
         settings.upstream_token_header.clone(),
     );
+    #[cfg(feature = "native-oauth-candidate")]
+    if let Some(candidate) = candidate {
+        return candidate.serve(server, http_settings).await;
+    }
     run_http_server(server, http_settings).await
 }
 

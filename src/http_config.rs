@@ -133,6 +133,10 @@ impl HttpAuthSettings {
 
 impl HttpSettings {
     pub fn from_env() -> Result<Self> {
+        Self::from_env_with_auth(HttpAuthSettings::from_env()?)
+    }
+
+    pub(crate) fn from_env_with_auth(auth: HttpAuthSettings) -> Result<Self> {
         let bind_addr = env_setting("GA4_MCP_BIND_ADDR", DEFAULT_BIND_ADDR)
             .parse::<SocketAddr>()
             .map_err(|err| anyhow!("invalid GA4_MCP_BIND_ADDR: {err}"))?;
@@ -175,7 +179,6 @@ impl HttpSettings {
                 "non-loopback HTTP exposure requires native TLS; set GA4_MCP_TLS_CERT_PATH and GA4_MCP_TLS_KEY_PATH"
             ));
         }
-        let auth = HttpAuthSettings::from_env()?;
         validate_public_exposure_auth_posture(allow_non_loopback, &auth)?;
         let stateless_http = env_flag("GA4_MCP_STATELESS_HTTP", false)?;
 
@@ -210,6 +213,20 @@ impl HttpSettings {
 
     pub fn client_ip_allowed(&self, ip: std::net::IpAddr) -> bool {
         self.allowed_cidrs.iter().any(|cidr| cidr.contains(&ip))
+    }
+
+    /// Keep the MCP bearer and Google credential domains separate in every HTTP mode.
+    pub fn validate_upstream_credential_posture(
+        &self,
+        upstream_source: UpstreamTokenSource,
+        upstream_header: &str,
+    ) -> Result<()> {
+        validate_http_credential_posture(
+            self.allow_non_loopback || !self.bind_addr.ip().is_loopback(),
+            self.auth.enabled,
+            upstream_source,
+            upstream_header,
+        )
     }
 
     pub fn validate_stateless_profile(
@@ -248,6 +265,28 @@ fn validate_scratchpad_http_posture(
     if !loopback_only || inbound_auth_enabled || accepts_request_tokens || !allow_single_user {
         return Err(anyhow!(
             "HTTP scratchpad sessions are not principal-isolated; use stdio or explicitly opt in to a trusted single-user loopback HTTP service with GA4_MCP_ALLOW_LOCAL_SINGLE_USER_SCRATCHPAD_HTTP=1, inbound auth disabled, and upstream token source config"
+        ));
+    }
+    Ok(())
+}
+
+fn validate_http_credential_posture(
+    public_exposure: bool,
+    inbound_auth_enabled: bool,
+    upstream_source: UpstreamTokenSource,
+    upstream_header: &str,
+) -> Result<()> {
+    if public_exposure && upstream_source != UpstreamTokenSource::RequestHeader {
+        return Err(anyhow!(
+            "non-loopback HTTP requires upstream token source request_header; server credentials are local only"
+        ));
+    }
+    if upstream_source.uses_request_header()
+        && (upstream_header.eq_ignore_ascii_case("proxy-authorization")
+            || (inbound_auth_enabled && upstream_header.eq_ignore_ascii_case("authorization")))
+    {
+        return Err(anyhow!(
+            "HTTP requires a distinct upstream Google token header when inbound MCP OAuth is enabled; proxy-authorization is never accepted"
         ));
     }
     Ok(())
@@ -588,6 +627,34 @@ mod tests {
                             )
                             .is_ok(),
                             loopback && !inbound_auth && !request_tokens && opt_in
+                        );
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn http_credential_posture_separates_bearers_and_restricts_ambient_credentials() {
+        for public in [false, true] {
+            for auth in [false, true] {
+                for source in [
+                    UpstreamTokenSource::Config,
+                    UpstreamTokenSource::RequestHeader,
+                    UpstreamTokenSource::RequestHeaderOrConfig,
+                ] {
+                    for header in [
+                        "Authorization",
+                        "x-ga4-google-authorization",
+                        "Proxy-Authorization",
+                    ] {
+                        let valid = (!public || source == UpstreamTokenSource::RequestHeader)
+                            && (!source.uses_request_header()
+                                || (header != "Proxy-Authorization"
+                                    && (!auth || header != "Authorization")));
+                        assert_eq!(
+                            validate_http_credential_posture(public, auth, source, header).is_ok(),
+                            valid
                         );
                     }
                 }

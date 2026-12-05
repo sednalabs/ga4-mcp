@@ -75,6 +75,16 @@ and realtime scratchpad ingest support up to two named minute ranges.
 - `preview_report_request`
 - `check_report_compatibility`
 
+### Additional opt-in tools
+
+- `search_change_history_events` — elevated read-only `audit` profile.
+- `query_bigquery_export` — bounded aggregate export reports, local stdio `bigquery` profile; dry-run by default.
+- `create_reporting_data_annotation`, `create_custom_dimension`, `create_key_event` — trusted local stdio `mutation` profile only, with per-operation client approval.
+
+The complete developer schema includes these tools; live discovery and dispatch
+are filtered by the active profile. See the [tool guide](docs/TOOL_GUIDE.md) for
+scope, cost and approval requirements.
+
 ### Scratchpad tools (requires `scratchpad` profile)
 
 - `scratchpad_open_session`
@@ -107,7 +117,7 @@ Straight answer:
 - Non-interactive automation: use `config` with ADC, a service account, or an
   explicit refresh-token config.
 
-Required Google scope for all modes:
+Default Google scope for ordinary read/report modes (opt-in profiles have separate exact scope requirements below):
 
 - `https://www.googleapis.com/auth/analytics.readonly`
 
@@ -233,7 +243,9 @@ export GOOGLE_ANALYTICS_MCP_UPSTREAM_TOKEN_HEADER=authorization
 ```
 
 In this mode, each MCP request must carry a Google access token (usually
-`Authorization: Bearer <token>`), acquired by the client's interactive OAuth flow.
+`Authorization: Bearer <token>` when inbound MCP auth is disabled), acquired by
+the client's interactive OAuth flow. When inbound MCP OAuth is enabled, use a
+separate Google token header such as `x-google-access-token`.
 
 #### Hybrid local mode
 
@@ -244,8 +256,7 @@ export GOOGLE_ANALYTICS_MCP_UPSTREAM_TOKEN_HEADER=authorization
 
 Use this for loopback user-level services when you want painless local ADC
 fallback without breaking clients that already send per-request Google tokens.
-Do not expose this mode publicly unless inbound MCP auth is enabled and
-configured deliberately.
+This mode is restricted to loopback HTTP even when inbound MCP auth is enabled.
 
 Google OAuth endpoints for client configuration:
 
@@ -386,9 +397,20 @@ build from source using Cargo.
 Set `GOOGLE_ANALYTICS_MCP_CAPABILITY_PROFILE` (or `--capability-profile`) to control tool authorization:
 
 - `read_only` (default): GA read/report tools only; all `scratchpad_*` tools are blocked.
-- `scratchpad`: full GA + scratchpad surface.
+- `scratchpad`: GA read/report and scratchpad surface.
+- `audit`: GA read/report and configuration history (no scratchpad or GA mutations).
+  Requires exact `GOOGLE_ANALYTICS_MCP_SCOPE=https://www.googleapis.com/auth/analytics.edit`.
+- `bigquery`: trusted local stdio only, configured credentials and the exact scope pair
+  `https://www.googleapis.com/auth/analytics.readonly https://www.googleapis.com/auth/bigquery.readonly`.
+  Operator-defined linked export project, billing project, location and maximum bytes are required.
+  Dry runs are the default; paid execution requires separate operator and caller opt-in.
+  The read-only credential cannot remotely cancel a job; the provider timeout is best effort.
+- `mutation`: trusted local stdio only, config-only credentials, and per-operation client approval. No HTTP exposure. See the security model.
+  Requires exact `GOOGLE_ANALYTICS_MCP_SCOPE=https://www.googleapis.com/auth/analytics.edit`.
 
-Scratchpad sessions are not yet isolated by authenticated principal. Use stdio
+Shared HTTP scratchpads remain disabled in release builds. The disposable
+hosted candidate has passed offline verified-principal and upstream-identity
+isolation, but this does not authorize production activation. Use stdio
 for scratchpad workflows, or a dedicated single-user loopback HTTP process with
 `GOOGLE_ANALYTICS_MCP_UPSTREAM_TOKEN_SOURCE=config`, inbound auth disabled,
 and `GA4_MCP_ALLOW_LOCAL_SINGLE_USER_SCRATCHPAD_HTTP=1`. Never share or proxy
@@ -524,18 +546,31 @@ All settings are available as CLI flags and env vars.
 - `GA4_MCP_AUTH_JTI_ENFORCE_BEARER`
 - `GA4_MCP_AUTH_CLOCK_SKEW_S`
 - `GA4_MCP_AUTH_STRICT_OAUTH`
+- `GA4_MCP_STATELESS_HTTP` (opt-in read-only JSON responses without legacy MCP transport sessions; request-only Google credentials)
+
+## Hosted qualification limits
+
+The ordinary external JWKS, introspection and delegation modes remain supported.
+Native browser OAuth with bound Google credentials has passed offline router/SDK
+and disposable packaged-candidate fixtures, including PostgreSQL custody,
+independent replicas, restart, rotation, revocation and shared admission.
+The ordinary release HTTP entrypoint does not mount native OAuth; the release
+image also rejects hosted scratchpads. Offline packaged qualification is not
+production activation or final security/release acceptance. See the
+[security model](docs/SECURITY_MODEL.md) for deployment restrictions.
 
 ## Security Posture
 
 - Read-only GA scope by default.
-- No GA mutation/write tools.
+- GA mutation tools are hidden and denied by default; only the explicit local stdio `mutation` profile permits the three guarded creation operations. The `audit` and `bigquery` profiles never authorize GA writes.
 - Input validation fails closed on malformed ids/arguments.
 - Capability profile gates scratchpad access.
-- Non-loopback HTTP requires explicit allow + TLS.
+- Non-loopback HTTP requires explicit allow, TLS and `request_header` mode; server-owned Google credentials are local only.
 - When `GOOGLE_ANALYTICS_MCP_UPSTREAM_TOKEN_SOURCE=config`, auth headers on `/mcp` are rejected if inbound auth is off.
 - When `GOOGLE_ANALYTICS_MCP_UPSTREAM_TOKEN_SOURCE=request_header` (or `request_header_or_config`), request tokens are accepted and used per call.
+- A `request_header` runtime does not load server OAuth client files, initialize local ADC providers or acquire configured credentials. Explicit local `auth status` / `auth doctor` diagnostics can still inspect configured credentials; they do not qualify a hosted request token.
 - `request_header_or_config` is the local convenience mode: request token first, ADC/OAuth-refresh fallback second.
-- `/health` is not auto-whitelisted by the auth surface; when inbound auth is enabled, unauthenticated health checks are denied unless you front the route separately.
+- `/health` is not auto-whitelisted by the auth surface; when inbound auth is enabled, unauthenticated health checks are denied unless you front the route separately. The opt-in PostgreSQL quota profile exposes only the exact readiness route, still behind host/IP admission, returning minimal status (200 or 503) without authentication; other paths remain subject to the existing auth surface.
 - Inbound OAuth verification (when enabled) is for MCP access control. Upstream GA token source is independently controlled by `GOOGLE_ANALYTICS_MCP_UPSTREAM_TOKEN_SOURCE`.
 - For non-loopback exposure with auth enabled, strict OAuth parsing is required and configured auth URLs must use `https://`.
 

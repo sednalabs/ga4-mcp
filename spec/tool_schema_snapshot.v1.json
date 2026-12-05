@@ -229,6 +229,209 @@
       "name": "check_report_compatibility"
     },
     {
+      "annotations": {
+        "destructiveHint": false,
+        "idempotentHint": false,
+        "openWorldHint": true,
+        "readOnlyHint": false
+      },
+      "description": "Create one GA4 custom dimension after explicit client approval (local mutation profile only).",
+      "inputSchema": {
+        "$defs": {
+          "PropertyId": {
+            "anyOf": [
+              {
+                "format": "uint64",
+                "minimum": 0,
+                "type": "integer"
+              },
+              {
+                "type": "string"
+              }
+            ]
+          }
+        },
+        "$schema": "https://json-schema.org/draft/2020-12/schema",
+        "additionalProperties": false,
+        "properties": {
+          "description": {
+            "default": null,
+            "description": "Optional description (up to 150 characters).",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "disallow_ads_personalization": {
+            "default": null,
+            "description": "Optional ads personalization restriction, supported only for USER scope.",
+            "type": [
+              "boolean",
+              "null"
+            ]
+          },
+          "display_name": {
+            "description": "Dimension display name.",
+            "type": "string"
+          },
+          "parameter_name": {
+            "description": "Tagging parameter name.",
+            "type": "string"
+          },
+          "property_id": {
+            "$ref": "#/$defs/PropertyId",
+            "description": "The Google Analytics property id as integer or \"properties/<id>\"."
+          },
+          "scope": {
+            "description": "Dimension scope: EVENT, USER or ITEM.",
+            "type": "string"
+          }
+        },
+        "required": [
+          "property_id",
+          "parameter_name",
+          "display_name",
+          "scope"
+        ],
+        "type": "object"
+      },
+      "name": "create_custom_dimension"
+    },
+    {
+      "annotations": {
+        "destructiveHint": false,
+        "idempotentHint": false,
+        "openWorldHint": true,
+        "readOnlyHint": false
+      },
+      "description": "Create one GA4 key event after explicit client approval (local mutation profile only).",
+      "inputSchema": {
+        "$defs": {
+          "PropertyId": {
+            "anyOf": [
+              {
+                "format": "uint64",
+                "minimum": 0,
+                "type": "integer"
+              },
+              {
+                "type": "string"
+              }
+            ]
+          }
+        },
+        "$schema": "https://json-schema.org/draft/2020-12/schema",
+        "additionalProperties": false,
+        "properties": {
+          "counting_method": {
+            "description": "ONCE_PER_EVENT or ONCE_PER_SESSION.",
+            "type": "string"
+          },
+          "default_currency_code": {
+            "default": null,
+            "description": "Optional three-letter ISO 4217 currency code; requires default_numeric_value.",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "default_numeric_value": {
+            "default": null,
+            "description": "Optional finite default numeric value; requires default_currency_code.",
+            "format": "double",
+            "type": [
+              "number",
+              "null"
+            ]
+          },
+          "event_name": {
+            "description": "GA4 event name.",
+            "type": "string"
+          },
+          "property_id": {
+            "$ref": "#/$defs/PropertyId",
+            "description": "The Google Analytics property id as integer or \"properties/<id>\"."
+          }
+        },
+        "required": [
+          "property_id",
+          "event_name",
+          "counting_method"
+        ],
+        "type": "object"
+      },
+      "name": "create_key_event"
+    },
+    {
+      "annotations": {
+        "destructiveHint": false,
+        "idempotentHint": false,
+        "openWorldHint": true,
+        "readOnlyHint": false
+      },
+      "description": "Create one GA4 reporting annotation after explicit client approval (local mutation profile only).",
+      "inputSchema": {
+        "$defs": {
+          "PropertyId": {
+            "anyOf": [
+              {
+                "format": "uint64",
+                "minimum": 0,
+                "type": "integer"
+              },
+              {
+                "type": "string"
+              }
+            ]
+          }
+        },
+        "$schema": "https://json-schema.org/draft/2020-12/schema",
+        "additionalProperties": false,
+        "properties": {
+          "color": {
+            "description": "One of PURPLE, BROWN, BLUE, GREEN, RED or CYAN.",
+            "type": "string"
+          },
+          "description": {
+            "default": null,
+            "description": "Optional description (up to 500 characters).",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "end_date": {
+            "default": null,
+            "description": "Optional inclusive end date, YYYY-MM-DD.",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "property_id": {
+            "$ref": "#/$defs/PropertyId",
+            "description": "The Google Analytics property id as integer or \"properties/<id>\"."
+          },
+          "start_date": {
+            "description": "Inclusive Gregorian start date, YYYY-MM-DD.",
+            "type": "string"
+          },
+          "title": {
+            "description": "Annotation title (nonblank, up to 100 characters).",
+            "type": "string"
+          }
+        },
+        "required": [
+          "property_id",
+          "title",
+          "color",
+          "start_date"
+        ],
+        "type": "object"
+      },
+      "name": "create_reporting_data_annotation"
+    },
+    {
       "description": "Return copyable Google Analytics auth login commands, including direct browser OAuth when a client id file is supplied.",
       "inputSchema": {
         "$schema": "https://json-schema.org/draft/2020-12/schema",
@@ -832,6 +1035,75 @@
         "type": "object"
       },
       "name": "preview_report_request"
+    },
+    {
+      "description": "Dry-run or execute a bounded predefined GA4 BigQuery daily-export report. Requires the local BigQuery profile. No arbitrary SQL or raw user identifiers.",
+      "inputSchema": {
+        "$defs": {
+          "PropertyId": {
+            "anyOf": [
+              {
+                "format": "uint64",
+                "minimum": 0,
+                "type": "integer"
+              },
+              {
+                "type": "string"
+              }
+            ]
+          }
+        },
+        "$schema": "https://json-schema.org/draft/2020-12/schema",
+        "additionalProperties": false,
+        "properties": {
+          "end_date": {
+            "description": "Last daily export date, YYYY-MM-DD (inclusive; at most 31 days).",
+            "type": "string"
+          },
+          "execute": {
+            "default": false,
+            "description": "Execute after a successful dry run only when explicitly enabled by the operator.",
+            "type": "boolean"
+          },
+          "max_rows": {
+            "default": null,
+            "description": "Result cap from 1 through 500 (default 100).",
+            "format": "uint32",
+            "minimum": 0,
+            "type": [
+              "integer",
+              "null"
+            ]
+          },
+          "maximum_bytes_billed": {
+            "description": "Caller-selected positive upper bound on bytes billed (also capped by the operator).",
+            "format": "uint64",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "property_id": {
+            "$ref": "#/$defs/PropertyId",
+            "description": "The Google Analytics property id as integer or \"properties/<id>\"."
+          },
+          "report_kind": {
+            "description": "daily_events, daily_sessions, event_transitions, first_user_acquisition, or item_categories.",
+            "type": "string"
+          },
+          "start_date": {
+            "description": "First daily export date, YYYY-MM-DD.",
+            "type": "string"
+          }
+        },
+        "required": [
+          "property_id",
+          "report_kind",
+          "start_date",
+          "end_date",
+          "maximum_bytes_billed"
+        ],
+        "type": "object"
+      },
+      "name": "query_bigquery_export"
     },
     {
       "description": "Runs a Google Analytics Admin API access report for an account.",
@@ -1783,7 +2055,7 @@
       "name": "run_property_access_report"
     },
     {
-      "description": "Runs a Google Analytics realtime report using the Data API.",
+      "description": "Runs a Google Analytics realtime report using the Data API. Realtime results support a bounded row limit but not offset or cursor pagination.",
       "inputSchema": {
         "$defs": {
           "PropertyId": {
@@ -1843,7 +2115,7 @@
         "properties": {
           "cursor": {
             "default": null,
-            "description": "Opaque pagination cursor from `meta.next_cursor`.",
+            "description": "Realtime reports do not return a pagination cursor because the upstream API has no offset field.",
             "type": [
               "string",
               "null"
@@ -1911,6 +2183,7 @@
           },
           "offset": {
             "default": null,
+            "description": "Realtime API requests accept a result limit but do not support offset pagination.",
             "format": "uint64",
             "minimum": 0,
             "type": [
@@ -2293,7 +2566,7 @@
       "name": "scratchpad_get_runtime_limits"
     },
     {
-      "description": "Runs a GA realtime report and ingests the returned rows into a normalized scratchpad DuckDB table.",
+      "description": "Runs one bounded GA realtime report request and ingests its returned rows into a normalized scratchpad DuckDB table. Realtime API offset pagination is not supported.",
       "inputSchema": {
         "$defs": {
           "PropertyId": {
@@ -2358,7 +2631,7 @@
           },
           "cursor": {
             "default": null,
-            "description": "Opaque pagination cursor from `meta.next_cursor`.",
+            "description": "Realtime reports do not return a pagination cursor because the upstream API has no offset field.",
             "type": [
               "string",
               "null"
@@ -2426,6 +2699,7 @@
           },
           "offset": {
             "default": null,
+            "description": "Realtime API requests accept a result limit but do not support offset pagination.",
             "format": "uint64",
             "minimum": 0,
             "type": [
@@ -3212,6 +3486,147 @@
         "type": "object"
       },
       "name": "scratchpad_summarize_table"
+    },
+    {
+      "description": "Search bounded GA configuration change history. Requires the audit profile and analytics.edit; secret-bearing snapshots are excluded.",
+      "inputSchema": {
+        "$defs": {
+          "AccountId": {
+            "anyOf": [
+              {
+                "format": "uint64",
+                "minimum": 0,
+                "type": "integer"
+              },
+              {
+                "type": "string"
+              }
+            ]
+          },
+          "PropertyId": {
+            "anyOf": [
+              {
+                "format": "uint64",
+                "minimum": 0,
+                "type": "integer"
+              },
+              {
+                "type": "string"
+              }
+            ]
+          }
+        },
+        "$schema": "https://json-schema.org/draft/2020-12/schema",
+        "properties": {
+          "account_id": {
+            "$ref": "#/$defs/AccountId",
+            "description": "The Google Analytics account id as integer or \"accounts/<id>\"."
+          },
+          "actions": {
+            "default": null,
+            "description": "Optional action types: CREATED, UPDATED or DELETED.",
+            "items": {
+              "type": "string"
+            },
+            "type": [
+              "array",
+              "null"
+            ]
+          },
+          "actor_emails": {
+            "default": null,
+            "description": "Optional actor email filters (sensitive; never logged).",
+            "items": {
+              "type": "string"
+            },
+            "type": [
+              "array",
+              "null"
+            ]
+          },
+          "earliest_change_time": {
+            "default": null,
+            "description": "Optional inclusive RFC3339 start timestamp.",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "include_actor_email": {
+            "default": false,
+            "description": "Include actor email addresses in results; defaults to false.",
+            "type": "boolean"
+          },
+          "include_resource_snapshots": {
+            "default": false,
+            "description": "Include allowlisted configuration snapshot fields; defaults to false.",
+            "type": "boolean"
+          },
+          "latest_change_time": {
+            "default": null,
+            "description": "Optional inclusive RFC3339 end timestamp.",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "max_pages": {
+            "default": null,
+            "description": "Optional number of pages, between 1 and 10 (default 1).",
+            "format": "uint32",
+            "minimum": 0,
+            "type": [
+              "integer",
+              "null"
+            ]
+          },
+          "page_size": {
+            "default": null,
+            "description": "Optional provider page size, between 1 and 200 (default 50).",
+            "format": "uint32",
+            "minimum": 0,
+            "type": [
+              "integer",
+              "null"
+            ]
+          },
+          "page_token": {
+            "default": null,
+            "description": "Optional provider continuation token from an earlier identical search.",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "property_id": {
+            "anyOf": [
+              {
+                "$ref": "#/$defs/PropertyId"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "description": "Optional child property filter, as an integer or resource name."
+          },
+          "resource_types": {
+            "default": null,
+            "description": "Optional GA v1beta change-history resource types.",
+            "items": {
+              "type": "string"
+            },
+            "type": [
+              "array",
+              "null"
+            ]
+          }
+        },
+        "required": [
+          "account_id"
+        ],
+        "type": "object"
+      },
+      "name": "search_change_history_events"
     }
   ],
   "version": 1

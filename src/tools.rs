@@ -12,8 +12,10 @@ use std::{
 use duckdb::arrow::datatypes::DataType as DuckDataType;
 use duckdb::types::Value as DuckValue;
 use mcp_toolkit_observability::{EventContext, Level, emit_event, safe_error, safe_text};
+use rmcp::handler::server::tool::{InputResponses, RequestState};
 use rmcp::handler::server::wrapper::Parameters;
-use rmcp::model::CallToolResult;
+use rmcp::model::{CallToolResponse, CallToolResult};
+use rmcp::service::{RequestContext, RoleServer};
 use rmcp::tool;
 use rmcp::tool_router;
 use schemars::JsonSchema;
@@ -24,6 +26,7 @@ use crate::auth_ux::{
     auth_login_cli_command, google_provider_auth_config, local_credential_material_detected,
     login_command_for_scope_with_cloudsdk, quota_project_command_with_cloudsdk,
 };
+use crate::change_history::ChangeHistoryArgs;
 use crate::config::{
     DEFAULT_ANALYTICS_SCOPE, UpstreamTokenSource, conventional_adc_credentials_path,
     server_adc_credentials_path, server_cloudsdk_config_dir,
@@ -1285,6 +1288,82 @@ impl AnalyticsMcp {
         }
     }
 
+    #[tool(
+        name = "create_reporting_data_annotation",
+        description = "Create one GA4 reporting annotation after explicit client approval (local mutation profile only).",
+        annotations(
+            read_only_hint = false,
+            destructive_hint = false,
+            idempotent_hint = false,
+            open_world_hint = true
+        )
+    )]
+    async fn create_reporting_data_annotation(
+        &self,
+        context: RequestContext<RoleServer>,
+        RequestState(state): RequestState,
+        InputResponses(responses): InputResponses,
+        Parameters(args): Parameters<crate::mutations::AnnotationArgs>,
+    ) -> Result<CallToolResponse, crate::McpError> {
+        Ok(crate::mutations::execute(self, args.plan(), context, state, responses).await)
+    }
+
+    #[tool(
+        name = "create_custom_dimension",
+        description = "Create one GA4 custom dimension after explicit client approval (local mutation profile only).",
+        annotations(
+            read_only_hint = false,
+            destructive_hint = false,
+            idempotent_hint = false,
+            open_world_hint = true
+        )
+    )]
+    async fn create_custom_dimension(
+        &self,
+        context: RequestContext<RoleServer>,
+        RequestState(state): RequestState,
+        InputResponses(responses): InputResponses,
+        Parameters(args): Parameters<crate::mutations::CustomDimensionArgs>,
+    ) -> Result<CallToolResponse, crate::McpError> {
+        Ok(crate::mutations::execute(self, args.plan(), context, state, responses).await)
+    }
+
+    #[tool(
+        name = "create_key_event",
+        description = "Create one GA4 key event after explicit client approval (local mutation profile only).",
+        annotations(
+            read_only_hint = false,
+            destructive_hint = false,
+            idempotent_hint = false,
+            open_world_hint = true
+        )
+    )]
+    async fn create_key_event(
+        &self,
+        context: RequestContext<RoleServer>,
+        RequestState(state): RequestState,
+        InputResponses(responses): InputResponses,
+        Parameters(args): Parameters<crate::mutations::KeyEventArgs>,
+    ) -> Result<CallToolResponse, crate::McpError> {
+        Ok(crate::mutations::execute(self, args.plan(), context, state, responses).await)
+    }
+
+    /// Search account configuration history using the elevated audit profile.
+    #[tool(
+        name = "search_change_history_events",
+        description = "Search bounded GA configuration change history. Requires the audit profile and analytics.edit; secret-bearing snapshots are excluded."
+    )]
+    async fn search_change_history_events(
+        &self,
+        Parameters(args): Parameters<ChangeHistoryArgs>,
+    ) -> Result<CallToolResult, crate::McpError> {
+        let started = Instant::now();
+        match self.client.search_change_history_events(&args).await {
+            Ok(data) => Ok(contract_success(data, started)),
+            Err(err) => Ok(contract_error(err, started)),
+        }
+    }
+
     /// Get account-level data sharing settings from the Admin API.
     #[tool(
         name = "get_account_data_sharing_settings",
@@ -1372,6 +1451,22 @@ impl AnalyticsMcp {
             )
             .await
         {
+            Ok(data) => Ok(contract_success(data, started)),
+            Err(err) => Ok(contract_error(err, started)),
+        }
+    }
+
+    /// Query aggregate daily GA4 BigQuery event-export tables with a bounded cost estimate.
+    #[tool(
+        name = "query_bigquery_export",
+        description = "Dry-run or execute a bounded predefined GA4 BigQuery daily-export report. Requires the local BigQuery profile. No arbitrary SQL or raw user identifiers."
+    )]
+    async fn query_bigquery_export(
+        &self,
+        Parameters(args): Parameters<crate::bigquery::ExportQueryArgs>,
+    ) -> Result<CallToolResult, crate::McpError> {
+        let started = Instant::now();
+        match self.client.query_bigquery_export(args).await {
             Ok(data) => Ok(contract_success(data, started)),
             Err(err) => Ok(contract_error(err, started)),
         }
@@ -7193,7 +7288,9 @@ fn auth_next_steps(
 
 fn scope_allows_analytics_read(scope: &str) -> bool {
     scope.split([',', ' ', '\n', '\t']).any(|item| {
-        item == DEFAULT_ANALYTICS_SCOPE || item == "https://www.googleapis.com/auth/analytics"
+        item == DEFAULT_ANALYTICS_SCOPE
+            || item == crate::config::ANALYTICS_EDIT_SCOPE
+            || item == "https://www.googleapis.com/auth/analytics"
     })
 }
 

@@ -31,6 +31,8 @@ use crate::scratchpad::SharedScratchpadSessionManager;
 pub struct AnalyticsMcp {
     pub client: Arc<AnalyticsApiClient>,
     pub scratchpad_sessions: SharedScratchpadSessionManager,
+    pub(crate) mutation_approvals: Arc<mcp_toolkit_core::scoped_cursor::ScopedCursorStore>,
+    pub(crate) hosted_scratchpad: Option<Arc<crate::hosted_scratchpad::HostedScratchpadVerifier>>,
     capability_profile: CapabilityProfile,
     upstream_token_source: UpstreamTokenSource,
     upstream_token_header: String,
@@ -48,6 +50,8 @@ impl AnalyticsMcp {
         Self {
             client,
             scratchpad_sessions,
+            mutation_approvals: Arc::new(crate::mutations::approval_store()),
+            hosted_scratchpad: None,
             capability_profile,
             upstream_token_source,
             upstream_token_header,
@@ -70,6 +74,7 @@ impl AnalyticsMcp {
 
     fn is_tool_allowed(&self, tool_name: &str) -> bool {
         tool_allowed_for_profile(self.capability_profile, tool_name)
+            && !(self.hosted_scratchpad.is_some() && tool_name == "scratchpad_set_runtime_limits")
     }
 
     /// Return the upstream token source used by request dispatch.
@@ -138,7 +143,6 @@ impl ServerHandler for AnalyticsMcp {
             self.upstream_token_source,
             &self.upstream_token_header,
         );
-        let tool_context = ToolCallContext::new(self, request, context);
         async move {
             if !self.is_tool_allowed(&tool_name) {
                 emit_event(
@@ -155,6 +159,11 @@ impl ServerHandler for AnalyticsMcp {
                 let result = contract::error(err, 0);
                 return Ok(result.into());
             }
+
+            let request_token = match request_token {
+                Ok(token) => token,
+                Err(error) => return Ok(contract::error(error, 0).into()),
+            };
 
             emit_event(
                 Level::INFO,
@@ -181,11 +190,76 @@ impl ServerHandler for AnalyticsMcp {
                 ],
             );
 
+            // Hold an activity guard across the complete hosted tool future.
+            // Idle expiry may run only between such calls, never during one.
+            let _scratchpad_activity = if tool_name.starts_with("scratchpad_") {
+                if let Some(shard) = self
+                    .hosted_scratchpad
+                    .as_ref()
+                    .and_then(|verifier| verifier.shard.as_ref())
+                {
+                    match tokio::time::timeout(
+                        std::time::Duration::from_secs(3),
+                        shard.activity.clone().read_owned(),
+                    )
+                    .await
+                    {
+                        Ok(guard) => Some(guard),
+                        Err(_) => {
+                            return Ok(contract::error(
+                                AnalyticsError::policy_denied("scratchpad_cleanup_busy", tool_name),
+                                0,
+                            )
+                            .into());
+                        }
+                    }
+                } else {
+                    None
+                }
+            } else {
+                None
+            };
+
+            // A hosted scratchpad tool never receives the root manager. Resolve
+            // both verified identities and the current provider authority before
+            // constructing the request-specific handler.
+            let mut scoped = self.clone();
+            if let Some(verifier) = &self.hosted_scratchpad
+                && tool_name.starts_with("scratchpad_")
+            {
+                match verifier
+                    .manager_for_request(
+                        self.scratchpad_sessions.as_ref(),
+                        &context,
+                        &request,
+                        request_token.as_deref(),
+                        &token_header,
+                    )
+                    .await
+                {
+                    Ok(manager) => scoped.scratchpad_sessions = Arc::new(manager),
+                    Err(error) => return Ok(contract::error(error, 0).into()),
+                }
+            }
+            let tool_context = ToolCallContext::new(&scoped, request, context);
             let result = with_request_access_token_override(
                 request_token,
-                self.tool_router.call(tool_context),
+                scoped.tool_router.call(tool_context),
             )
             .await;
+
+            // Recheck connection-bound ownership after the tool executes.
+            // A disconnected old replica must not return a scratchpad result.
+            if let Some(verifier) = &self.hosted_scratchpad
+                && tool_name.starts_with("scratchpad_")
+                && !verifier.shard_ready().await
+            {
+                return Ok(contract::error(
+                    AnalyticsError::policy_denied("scratchpad_shard_unavailable", tool_name),
+                    0,
+                )
+                .into());
+            }
 
             match &result {
                 Ok(response) => {
@@ -216,24 +290,38 @@ fn upstream_token_override_from_context(
     context: &RequestContext<RoleServer>,
     source: UpstreamTokenSource,
     header_name: &str,
-) -> Option<String> {
+) -> Result<Option<String>, AnalyticsError> {
     if !source.uses_request_header() {
-        return None;
+        return Ok(None);
     }
-    context
-        .extensions
-        .get::<Parts>()
-        .and_then(|parts| upstream_token_override_from_parts(parts, header_name))
+    match context.extensions.get::<Parts>() {
+        Some(parts) => upstream_token_override_from_parts(parts, header_name),
+        None => Ok(None),
+    }
 }
 
-fn upstream_token_override_from_parts(parts: &Parts, header_name: &str) -> Option<String> {
-    parts
-        .headers
-        .get(header_name)
-        .and_then(|value| value.to_str().ok())
-        .map(str::trim)
-        .filter(|value| !value.is_empty())
-        .map(str::to_string)
+fn upstream_token_override_from_parts(
+    parts: &Parts,
+    header_name: &str,
+) -> Result<Option<String>, AnalyticsError> {
+    let mut values = parts.headers.get_all(header_name).iter();
+    let Some(value) = values.next() else {
+        return Ok(None);
+    };
+    let malformed = || {
+        AnalyticsError::malformed_request_access_token(
+            header_name,
+            "expected exactly one nonempty token header",
+        )
+    };
+    if values.next().is_some() {
+        return Err(malformed());
+    }
+    let raw = value.to_str().map_err(|_| malformed())?.trim();
+    if raw.is_empty() || raw.contains(',') {
+        return Err(malformed());
+    }
+    Ok(Some(raw.to_owned()))
 }
 
 fn tool_allowed_for_profile(profile: CapabilityProfile, tool_name: &str) -> bool {
@@ -782,14 +870,26 @@ mod tests {
     #[test]
     fn upstream_token_override_reads_authorization_header() {
         let parts = request_parts_with_headers(&[("authorization", "Bearer token-123")]);
-        let token = upstream_token_override_from_parts(&parts, "authorization");
+        let token = upstream_token_override_from_parts(&parts, "authorization").unwrap();
         assert_eq!(token.as_deref(), Some("Bearer token-123"));
+    }
+
+    #[test]
+    fn upstream_token_override_rejects_ambiguous_or_empty_headers() {
+        for headers in [
+            vec![("x-google-token", "a"), ("x-google-token", "b")],
+            vec![("x-google-token", "a,b")],
+            vec![("x-google-token", "")],
+        ] {
+            let parts = request_parts_with_headers(&headers);
+            assert!(upstream_token_override_from_parts(&parts, "x-google-token").is_err());
+        }
     }
 
     #[test]
     fn upstream_token_override_ignores_headers_in_config_mode() {
         let parts = request_parts_with_headers(&[("authorization", "Bearer token-123")]);
-        let token = upstream_token_override_from_parts(&parts, "x-google-access-token");
+        let token = upstream_token_override_from_parts(&parts, "x-google-access-token").unwrap();
         assert!(token.is_none(), "wrong header should not produce token");
 
         assert!(matches!(UpstreamTokenSource::Config, source if !source.uses_request_header()));

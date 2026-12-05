@@ -45,8 +45,28 @@ Do not bake user-level Google ADC files into a distributable image.
 
 The focused `container-smoke` GitHub workflow checks build, presence of
 both binaries, non-root runtime, and unauthenticated tool enumeration on the
-exact PR candidate. Successful CI is required before acceptance; a source
-review alone is not evidence that the image actually builds.
+exact PR candidate and main push for every image input change, including Rust
+source, manifests, and schemas. It also starts two independent network-isolated,
+non-root stateless HTTP containers, checks readiness and the credential-free
+read-only MCP catalogue, replaces a container and checks the catalogue again,
+and confirms explicitly blank quota configuration fails closed at startup.
+A separate required fixture starts two release-image replicas on a Docker
+internal bridge, a synthetic HTTPS JWKS issuer and an isolated PostgreSQL
+cluster. It verifies certificate validation, strict JWT admission, database
+identity, shared quota limits, replacement, missing upstream credentials and
+outage denial. The fixture never accesses Google. It does not qualify native
+OAuth custody or a production deployment. A separate hosted scratchpad candidate
+fixture builds an ephemeral image from the checked-out tree with only the
+compile-time activation gate changed in a temporary copy. The ordinary release
+image must reject hosted activation. The candidate runs on an internal Docker
+bridge with synthetic provider HTTPS responses at the fixed Google hostnames
+(mapped only inside the fixture containers), a fixture CA and fresh PostgreSQL.
+It checks real packaged startup, exclusive shard ownership, stable routing,
+cross-tenant data isolation, credential rotation, runtime limit denial,
+replacement, idle expiry and database outage. The candidate is never published;
+passing this test is evidence for review of the separate activation decision,
+not permission to deploy it. Successful CI is required before acceptance; a source review alone is not
+evidence that the image actually builds.
 
 ## Opt-in stateless read-only HTTP
 

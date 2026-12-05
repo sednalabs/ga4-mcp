@@ -36,11 +36,24 @@ struct GuardState {
 ///
 /// # Errors
 /// Returns an error when binding or HTTP serving fails.
-pub async fn run_http_server(server: AnalyticsMcp, settings: HttpSettings) -> Result<()> {
-    settings.validate_scratchpad_profile(
-        server.capability_profile(),
-        server.accepts_upstream_request_tokens(),
-    )?;
+pub async fn run_http_server(mut server: AnalyticsMcp, mut settings: HttpSettings) -> Result<()> {
+    if server.capability_profile() == crate::config::CapabilityProfile::BigQuery {
+        return Err(anyhow!(
+            "the BigQuery export profile is currently restricted to trusted local stdio"
+        ));
+    }
+    if server.capability_profile() == crate::config::CapabilityProfile::Mutation {
+        return Err(anyhow!(
+            "the mutation capability profile is restricted to trusted local stdio"
+        ));
+    }
+    let hosted = crate::hosted_scratchpad::HostedScratchpadVerifier::from_env(&settings, &server)?;
+    if hosted.is_none() {
+        settings.validate_scratchpad_profile(
+            server.capability_profile(),
+            server.accepts_upstream_request_tokens(),
+        )?;
+    }
     if server.upstream_token_source() != server.client.upstream_token_source()
         || server.upstream_token_header() != server.client.upstream_token_header()
     {
@@ -48,49 +61,47 @@ pub async fn run_http_server(server: AnalyticsMcp, settings: HttpSettings) -> Re
             "HTTP request dispatch and Google API client token configuration must agree"
         ));
     }
-    settings.validate_stateless_profile(
-        server.capability_profile(),
+    if let Some(verifier) = hosted {
+        // The scoped mode intentionally excludes legacy transport sessions:
+        // an MCP session identifier is not proof of principal ownership.
+        settings.stateless_http = true;
+        server.hosted_scratchpad = Some(Arc::new(verifier));
+    } else {
+        settings.validate_stateless_profile(
+            server.capability_profile(),
+            server.upstream_token_source(),
+            server.upstream_token_header(),
+        )?;
+    }
+    settings.validate_upstream_credential_posture(
         server.upstream_token_source(),
         server.upstream_token_header(),
     )?;
-    let server_factory = server.clone();
-    let runtime = build_local_streamable_http_service(
-        move || Ok(server_factory.clone()),
-        LocalStreamableHttpServiceConfig {
-            server_config: streamable_http_config(&settings),
-            ..Default::default()
-        },
-    );
-    let mcp_service = runtime.service;
-
-    let guard_state = GuardState {
-        settings: settings.clone(),
-        allow_mcp_auth_headers: server.accepts_upstream_request_tokens(),
+    let auth_layer = build_auth_surface_layer(&settings).await?;
+    let router = match crate::distributed_quota::PgQuota::from_env().await? {
+        Some(quota) => {
+            if let Some(verifier) = server.hosted_scratchpad.as_mut() {
+                let index = std::env::var("GA4_MCP_SCRATCHPAD_SHARD")
+                    .ok()
+                    .and_then(|raw| raw.parse::<i32>().ok())
+                    .ok_or_else(|| anyhow!("hosted scratchpad requires an operator shard index"))?;
+                Arc::get_mut(verifier)
+                    .ok_or_else(|| anyhow!("scratchpad verifier already shared"))?
+                    .claim_shard(quota.clone(), &server.scratchpad_sessions, index)
+                    .await?;
+            }
+            build_http_router_with_quota(server, &settings, auth_layer, quota)?
+        }
+        None if server.hosted_scratchpad.is_some() => {
+            return Err(anyhow!("hosted scratchpad requires shared quota admission"));
+        }
+        None => build_http_router(server, &settings, auth_layer)?,
     };
-    let mut router = Router::new()
-        .route("/health", get(health))
-        .nest_service("/mcp", mcp_service)
-        .layer(middleware::from_fn_with_state(
-            guard_state.clone(),
-            inbound_auth_guard,
-        ))
-        .layer(middleware::from_fn_with_state(
-            guard_state.clone(),
-            host_guard,
-        ))
-        .layer(middleware::from_fn_with_state(
-            guard_state.clone(),
-            client_ip_guard,
-        ))
-        .with_state(guard_state.clone());
-    if let Some(auth_layer) = build_auth_surface_layer(&settings).await? {
-        router = router.layer(auth_layer);
-    }
-    router = router.layer(middleware::from_fn_with_state(
-        guard_state.clone(),
-        request_audit,
-    ));
 
+    serve_router(router, settings).await
+}
+
+pub(crate) async fn serve_router(router: Router, settings: HttpSettings) -> Result<()> {
     mcp_toolkit_observability::emit_event(
         mcp_toolkit_observability::Level::INFO,
         "ga4_mcp.startup",
@@ -146,6 +157,238 @@ pub async fn run_http_server(server: AnalyticsMcp, settings: HttpSettings) -> Re
             .await?;
     }
     Ok(())
+}
+
+/// Assemble the production middleware and MCP router independently of the listener.
+pub(crate) fn build_http_router(
+    server: AnalyticsMcp,
+    settings: &HttpSettings,
+    auth_layer: Option<(AuthSurfaceLayer, Arc<Authenticator>)>,
+) -> Result<Router> {
+    build_http_router_inner(server, settings, auth_layer, None, None, None)
+}
+
+// Shared quota applies to strict externally authenticated read-only and
+// contained hosted scratchpad routes. Native OAuth uses its own single-witness
+// middleware to share the same atomic database admission.
+pub(crate) fn build_http_router_with_quota(
+    server: AnalyticsMcp,
+    settings: &HttpSettings,
+    auth_layer: Option<(AuthSurfaceLayer, Arc<Authenticator>)>,
+    quota: Arc<crate::distributed_quota::PgQuota>,
+) -> Result<Router> {
+    use crate::config::{CapabilityProfile, UpstreamTokenSource};
+    let allowed_profile = match server.capability_profile() {
+        CapabilityProfile::ReadOnly => server.hosted_scratchpad.is_none(),
+        CapabilityProfile::Scratchpad => server
+            .hosted_scratchpad
+            .as_ref()
+            .is_some_and(|v| v.shard.is_some()),
+        _ => false,
+    };
+    if !settings.stateless_http
+        || !settings.auth.enabled
+        || settings.auth.auth_config.mode != mcp_toolkit_auth::AuthMode::Jwks
+        || !settings.auth.auth_config.strict_oauth
+        || settings.auth.required_scopes.is_empty()
+        || !allowed_profile
+        || server.upstream_token_source() != UpstreamTokenSource::RequestHeader
+        || server.client.upstream_token_source() != UpstreamTokenSource::RequestHeader
+        || server.upstream_token_header() != server.client.upstream_token_header()
+        || auth_layer.is_none()
+    {
+        return Err(anyhow!(
+            "distributed quota requires strict authenticated stateless read-only or contained hosted scratchpad HTTP"
+        ));
+    }
+    build_http_router_inner(server, settings, auth_layer, None, None, Some(quota))
+}
+
+/// Assemble a contained, native OAuth read-only resource router for offline
+/// qualification. Production startup does not invoke this constructor until
+/// the complete browser flow, durable state and deployment gates are met.
+///
+/// # Errors
+/// Rejects stateful, elevated, ambient-credential or mismatched token posture.
+pub fn build_native_read_only_router(
+    server: AnalyticsMcp,
+    settings: &HttpSettings,
+    auth_layer: (AuthSurfaceLayer, Arc<Authenticator>),
+    store: Arc<
+        mcp_toolkit_auth::native_oauth::NativeOAuthStore<
+            crate::google_native_oauth::GoogleNativeCredentials,
+        >,
+    >,
+) -> Result<Router> {
+    build_native_read_only_router_with_routes(server, settings, auth_layer, store, None, None)
+}
+
+// Keep native public OAuth routes outside the resource authenticator, but
+// inside the same transport admission and audit layers.
+pub(crate) fn build_native_read_only_router_with_routes(
+    server: AnalyticsMcp,
+    settings: &HttpSettings,
+    auth_layer: (AuthSurfaceLayer, Arc<Authenticator>),
+    store: Arc<
+        dyn mcp_toolkit_auth::native_oauth::NativeOAuthBackend<
+                crate::google_native_oauth::GoogleNativeCredentials,
+            >,
+    >,
+    native_routes: Option<Router>,
+    quota: Option<Arc<crate::distributed_quota::PgQuota>>,
+) -> Result<Router> {
+    use crate::config::{CapabilityProfile, UpstreamTokenSource};
+    use crate::google_native_oauth::{NATIVE_GOOGLE_HEADER, NativeGrantDispatch};
+
+    if !settings.auth.enabled
+        || !settings.stateless_http
+        || server.capability_profile() != CapabilityProfile::ReadOnly
+        || server.hosted_scratchpad.is_some()
+        || server.upstream_token_source() != UpstreamTokenSource::RequestHeader
+        || server.client.upstream_token_source() != UpstreamTokenSource::RequestHeader
+        || server.upstream_token_header() != NATIVE_GOOGLE_HEADER
+        || server.client.upstream_token_header() != NATIVE_GOOGLE_HEADER
+    {
+        return Err(anyhow!(
+            "native OAuth requires strict stateless read-only request authority"
+        ));
+    }
+    let dispatch = NativeGrantDispatch {
+        authenticator: auth_layer.1.clone(),
+        store,
+        quota: quota.clone(),
+    };
+    build_http_router_inner(
+        server,
+        settings,
+        Some(auth_layer),
+        Some(dispatch),
+        native_routes,
+        quota,
+    )
+}
+
+fn build_http_router_inner(
+    server: AnalyticsMcp,
+    settings: &HttpSettings,
+    auth_layer: Option<(AuthSurfaceLayer, Arc<Authenticator>)>,
+    native: Option<crate::google_native_oauth::NativeGrantDispatch>,
+    native_routes: Option<Router>,
+    quota: Option<Arc<crate::distributed_quota::PgQuota>>,
+) -> Result<Router> {
+    let server_factory = server.clone();
+    let runtime = build_local_streamable_http_service(
+        move || Ok(server_factory.clone()),
+        LocalStreamableHttpServiceConfig {
+            server_config: streamable_http_config(settings),
+            ..Default::default()
+        },
+    );
+    let mcp_service = runtime.service;
+
+    let guard_state = GuardState {
+        settings: settings.clone(),
+        allow_mcp_auth_headers: server.accepts_upstream_request_tokens(),
+    };
+    let quota_readiness = quota.clone();
+    let shard_readiness = server
+        .hosted_scratchpad
+        .as_ref()
+        .and_then(|v| v.shard.clone());
+    let router = Router::new().nest_service("/mcp", mcp_service);
+    let router = if quota_readiness.is_none() {
+        router.route("/health", get(health))
+    } else {
+        router
+    };
+    let router = if let Some(dispatch) = native {
+        router.layer(middleware::from_fn_with_state(
+            dispatch,
+            crate::google_native_oauth::dispatch_native_google_grant,
+        ))
+    } else if server.hosted_scratchpad.is_some() {
+        let (_, authenticator) = auth_layer
+            .as_ref()
+            .ok_or_else(|| anyhow!("hosted scratchpad requires authenticated HTTP"))?;
+        router.layer(middleware::from_fn_with_state(
+            crate::hosted_scratchpad::HostedAuthGuard::new(
+                authenticator.clone(),
+                server.upstream_token_header().to_string(),
+                quota,
+                shard_readiness.clone(),
+            ),
+            crate::hosted_scratchpad::verify_hosted_mcp_request,
+        ))
+    } else if let Some(quota) = quota {
+        let (_, authenticator) = auth_layer
+            .as_ref()
+            .ok_or_else(|| anyhow!("distributed quota requires authenticated HTTP"))?;
+        router.layer(middleware::from_fn_with_state(
+            crate::distributed_quota::QuotaGuard {
+                authenticator: authenticator.clone(),
+                quota,
+            },
+            crate::distributed_quota::enforce,
+        ))
+    } else {
+        router
+    };
+    let mut router = router
+        .layer(middleware::from_fn_with_state(
+            guard_state.clone(),
+            inbound_auth_guard,
+        ))
+        .with_state(guard_state.clone());
+    if let Some((auth_layer, _)) = auth_layer {
+        router = router.layer(auth_layer);
+    }
+    if let Some(routes) = native_routes {
+        router = router.merge(routes);
+    }
+    // Only the opt-in quota profile exposes this exact readiness route.
+    // Keep the auth surface's unmatched-route deny policy for everything else.
+    // The host and client-IP guards below still cover readiness.
+    if let Some(quota) = quota_readiness {
+        router = router.merge(Router::new().route(
+            "/health",
+            get(move || {
+                let quota = quota.clone();
+                let shard = shard_readiness.clone();
+                async move {
+                    if quota.ready().await == Some(true)
+                        && match &shard {
+                            Some(shard) => shard.ready().await,
+                            None => true,
+                        }
+                    {
+                        (StatusCode::OK, Json(json!({"status": "ok"})))
+                    } else {
+                        (
+                            StatusCode::SERVICE_UNAVAILABLE,
+                            Json(json!({"status": "unavailable"})),
+                        )
+                    }
+                }
+            }),
+        ));
+    }
+    // Axum executes the last-added layer first. Transport admission must
+    // precede auth, including discovery responses handled by AuthSurfaceLayer.
+    router = router
+        .layer(middleware::from_fn_with_state(
+            guard_state.clone(),
+            host_guard,
+        ))
+        .layer(middleware::from_fn_with_state(
+            guard_state.clone(),
+            client_ip_guard,
+        ))
+        .layer(middleware::from_fn_with_state(
+            guard_state.clone(),
+            request_audit,
+        ));
+
+    Ok(router)
 }
 
 fn streamable_http_config(settings: &HttpSettings) -> StreamableHttpServerConfig {
@@ -446,7 +689,9 @@ fn auth_surface_allow_insecure_http(config: &AuthSurfaceConfig) -> bool {
     })
 }
 
-async fn build_auth_surface_layer(settings: &HttpSettings) -> Result<Option<AuthSurfaceLayer>> {
+async fn build_auth_surface_layer(
+    settings: &HttpSettings,
+) -> Result<Option<(AuthSurfaceLayer, Arc<Authenticator>)>> {
     if !settings.auth.enabled {
         return Ok(None);
     }
@@ -566,7 +811,7 @@ async fn build_auth_surface_layer(settings: &HttpSettings) -> Result<Option<Auth
         realm: settings.auth.realm.clone(),
         scopes_supported: settings.auth.scopes_supported.clone(),
         allowed_client_ids: settings.auth.allowed_client_ids.iter().cloned().collect(),
-        authenticator: auth,
+        authenticator: auth.clone(),
         resource_url_override: settings.auth.resource_url.clone(),
     };
 
@@ -574,7 +819,7 @@ async fn build_auth_surface_layer(settings: &HttpSettings) -> Result<Option<Auth
     surface.allow_insecure_http = auth_surface_allow_insecure_http(&surface);
     let layer = AuthSurfaceLayer::from_config(surface)
         .map_err(|err| anyhow!("invalid auth surface config: {err}"))?;
-    Ok(Some(layer))
+    Ok(Some((layer, auth)))
 }
 
 fn request_targets_mcp(path: &str) -> bool {

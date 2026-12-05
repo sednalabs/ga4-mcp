@@ -2,7 +2,7 @@
 //!
 //! Thin adapter around Google Analytics Admin/Data REST endpoints.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashSet};
 use std::env;
 use std::fs;
 use std::future::Future;
@@ -11,7 +11,7 @@ use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
-use gcp_auth::TokenProvider;
+use google_cloud_auth::credentials::{AccessTokenCredentials, Builder};
 use mcp_toolkit_auth::upstream_oauth::{
     RefreshTokenProvider, UpstreamOAuthError, google_authorized_user_adc_from_file,
 };
@@ -22,6 +22,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value, json};
 use tokio::sync::{OnceCell, RwLock};
 
+use crate::change_history::{ChangeHistoryArgs, project_event};
 use crate::config::{
     Settings, UpstreamTokenSource, conventional_adc_credentials_path,
     conventional_cloudsdk_config_dir, server_adc_credentials_path, server_cloudsdk_config_dir,
@@ -151,6 +152,7 @@ struct CachedAccessToken {
 
 #[derive(Debug, Clone)]
 enum UpstreamAuthMode {
+    RequestHeaderOnly,
     Adc,
     AuthorizedUserAdcFile(PathBuf),
     OAuthRefresh(Arc<OAuthRefreshConfig>),
@@ -158,6 +160,7 @@ enum UpstreamAuthMode {
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum AuthSource {
+    RequestHeaderOnly,
     GoogleDefaultProviderChain,
     GoogleAuthorizedUserAdcFile,
     OAuthRefreshToken,
@@ -166,6 +169,7 @@ pub enum AuthSource {
 impl AuthSource {
     pub fn as_str(self) -> &'static str {
         match self {
+            Self::RequestHeaderOnly => "request_header_only",
             Self::GoogleDefaultProviderChain => "google_default_provider_chain",
             Self::GoogleAuthorizedUserAdcFile => "google_authorized_user_adc_file",
             Self::OAuthRefreshToken => "oauth_refresh_token",
@@ -300,13 +304,22 @@ pub struct RunAccessReportRequest {
     pub time_zone: Option<String>,
 }
 
+#[cfg(test)]
+pub(crate) type MutationFixtureRequests = Arc<std::sync::Mutex<Vec<reqwest::Request>>>;
+
 #[derive(Clone)]
 pub struct AnalyticsApiClient {
     http: Client,
+    bigquery: Option<crate::bigquery::BigQueryExportClient>,
+    mutation_http: Option<Client>,
+    #[cfg(test)]
+    mutation_fixture_requests: Option<MutationFixtureRequests>,
+    #[cfg(test)]
+    report_fixture_origin: Option<Url>,
     auth_mode: UpstreamAuthMode,
     token_source: UpstreamTokenSource,
     token_header: Arc<str>,
-    token_provider: Arc<OnceCell<Arc<dyn TokenProvider>>>,
+    token_provider: Arc<OnceCell<Arc<AccessTokenCredentials>>>,
     oauth_token_provider: Arc<OnceCell<Arc<RefreshTokenProvider>>>,
     cached_oauth_token: Arc<RwLock<Option<CachedAccessToken>>>,
     analytics_scope: Arc<str>,
@@ -330,6 +343,17 @@ where
 
 impl AnalyticsApiClient {
     pub async fn from_settings(settings: &Settings) -> Result<Self, AnalyticsError> {
+        Self::build(settings, false)
+    }
+
+    // Explicit local auth CLI diagnostics, never the MCP runtime.
+    pub(crate) async fn from_settings_for_config_probe(
+        settings: &Settings,
+    ) -> Result<Self, AnalyticsError> {
+        Self::build(settings, true)
+    }
+
+    fn build(settings: &Settings, allow_config_probe: bool) -> Result<Self, AnalyticsError> {
         let mut headers = HeaderMap::new();
         let user_agent = HeaderValue::from_str(&settings.user_agent).map_err(|err| {
             AnalyticsError::AuthBootstrap(format!("invalid user-agent value: {err}"))
@@ -342,15 +366,52 @@ impl AnalyticsApiClient {
             .build()
             .map_err(AnalyticsError::Transport)?;
 
-        let auth_mode = select_auth_mode(settings)?;
+        let bigquery = if settings.capability_profile == crate::config::CapabilityProfile::BigQuery
+        {
+            Some(crate::bigquery::BigQueryExportClient::from_env(
+                settings.http_timeout,
+            )?)
+        } else {
+            None
+        };
 
-        let quota_project = settings
-            .quota_project
-            .clone()
-            .or_else(|| adc_quota_project_id_for_auth_mode(&auth_mode, settings.shared_adc));
+        let mutation_http =
+            if settings.capability_profile == crate::config::CapabilityProfile::Mutation {
+                Some(
+                    Client::builder()
+                        .timeout(settings.http_timeout)
+                        .https_only(true)
+                        .redirect(reqwest::redirect::Policy::none())
+                        .retry(reqwest::retry::never())
+                        .build()
+                        .map_err(AnalyticsError::Transport)?,
+                )
+            } else {
+                None
+            };
+
+        let auth_mode = if settings.upstream_token_source == UpstreamTokenSource::RequestHeader
+            && !allow_config_probe
+        {
+            UpstreamAuthMode::RequestHeaderOnly
+        } else {
+            select_auth_mode(settings)?
+        };
+
+        let quota_project = select_quota_project(
+            settings.upstream_token_source,
+            settings.quota_project.clone(),
+            || adc_quota_project_id_for_auth_mode(&auth_mode, settings.shared_adc),
+        );
 
         Ok(Self {
             http,
+            bigquery,
+            mutation_http,
+            #[cfg(test)]
+            mutation_fixture_requests: None,
+            #[cfg(test)]
+            report_fixture_origin: None,
             auth_mode,
             token_source: settings.upstream_token_source,
             token_header: settings.upstream_token_header.clone().into(),
@@ -358,7 +419,7 @@ impl AnalyticsApiClient {
             oauth_token_provider: Arc::new(OnceCell::new()),
             cached_oauth_token: Arc::new(RwLock::new(None)),
             analytics_scope: settings.analytics_scope.clone().into(),
-            admin_base_url: settings.admin_base_url.clone().into(),
+            admin_base_url: settings.admin_base_url.trim_end_matches('/').into(),
             data_base_url: settings.data_base_url.clone().into(),
             quota_project: quota_project.as_deref().map(Arc::<str>::from),
             max_page_size: settings.max_page_size,
@@ -368,6 +429,7 @@ impl AnalyticsApiClient {
 
     pub fn auth_source(&self) -> AuthSource {
         match &self.auth_mode {
+            UpstreamAuthMode::RequestHeaderOnly => AuthSource::RequestHeaderOnly,
             UpstreamAuthMode::Adc => AuthSource::GoogleDefaultProviderChain,
             UpstreamAuthMode::AuthorizedUserAdcFile(_) => AuthSource::GoogleAuthorizedUserAdcFile,
             UpstreamAuthMode::OAuthRefresh(_) => AuthSource::OAuthRefreshToken,
@@ -384,6 +446,11 @@ impl AnalyticsApiClient {
 
     pub fn upstream_token_header(&self) -> &str {
         self.token_header.as_ref()
+    }
+
+    pub(crate) fn uses_official_google_origins(&self) -> bool {
+        self.admin_base_url.as_ref() == "https://analyticsadmin.googleapis.com"
+            && self.data_base_url.as_ref() == "https://analyticsdata.googleapis.com"
     }
 
     pub fn quota_project_configured(&self) -> bool {
@@ -475,6 +542,91 @@ impl AnalyticsApiClient {
         .await
     }
 
+    pub(crate) async fn search_change_history_events(
+        &self,
+        args: &ChangeHistoryArgs,
+    ) -> Result<Value, AnalyticsError> {
+        if self.analytics_scope() != crate::config::ANALYTICS_EDIT_SCOPE {
+            return Err(AnalyticsError::policy_denied(
+                "read_only",
+                "search_change_history_events",
+            ));
+        }
+        let (account, mut body) = args.validated_request()?;
+        let page_size = self.normalized_page_size(Some(args.page_size.unwrap_or(50)));
+        let max_pages = self.normalized_max_pages(Some(args.max_pages.unwrap_or(1)));
+        body.insert("pageSize".to_string(), json!(page_size));
+        let url = format!(
+            "{}/v1beta/{account}:searchChangeHistoryEvents",
+            self.admin_base_url
+        );
+        let mut next = args.page_token.clone();
+        let mut seen = HashSet::new();
+        let mut events = Vec::new();
+        let mut pages = 0;
+        while pages < max_pages {
+            if let Some(token) = &next {
+                if !seen.insert(token.clone()) {
+                    return Err(AnalyticsError::Internal(
+                        "upstream repeated a change-history pagination token".to_string(),
+                    ));
+                }
+                body.insert("pageToken".to_string(), json!(token));
+            } else {
+                body.remove("pageToken");
+            }
+            let response = self
+                .post_json(ADMIN_API, &url, Value::Object(body.clone()))
+                .await
+                .map_err(|err| match err {
+                    AnalyticsError::UpstreamApi { status, .. }
+                    | AnalyticsError::GoogleApiFailure { status, .. } => {
+                        AnalyticsError::UpstreamApi {
+                            status,
+                            message: change_history_rejection_message(status).to_string(),
+                        }
+                    }
+                    other => other,
+                })?;
+            if !response.is_object() {
+                return Err(AnalyticsError::Internal(
+                    "invalid upstream change-history response".to_string(),
+                ));
+            }
+            if let Some(rows) = response.get("changeHistoryEvents") {
+                let rows = rows.as_array().ok_or_else(|| {
+                    AnalyticsError::Internal("invalid upstream change-history rows".to_string())
+                })?;
+                if rows.len() > page_size as usize {
+                    return Err(AnalyticsError::Internal(
+                        "upstream change-history page exceeded requested size".to_string(),
+                    ));
+                }
+                events.extend(rows.iter().map(|event| project_event(event, args)));
+            }
+            pages += 1;
+            next = response
+                .get("nextPageToken")
+                .and_then(Value::as_str)
+                .filter(|token| !token.trim().is_empty())
+                .map(str::to_string);
+            if next.is_none() {
+                break;
+            }
+        }
+        Ok(json!({
+            "change_history_events": events,
+            "meta": {
+                "pages_fetched": pages,
+                "page_size": page_size,
+                "truncated": next.is_some(),
+                "next_page_token": next,
+                "actor_emails_included": args.include_actor_email,
+                "resource_snapshots_included": args.include_resource_snapshots
+            }
+        }))
+    }
+
     pub async fn get_account_data_sharing_settings(
         &self,
         account_id: &AccountId,
@@ -545,6 +697,26 @@ impl AnalyticsApiClient {
                 "meta": meta,
             })
         })
+    }
+
+    pub(crate) async fn query_bigquery_export(
+        &self,
+        args: crate::bigquery::ExportQueryArgs,
+    ) -> Result<Value, AnalyticsError> {
+        let client = self
+            .bigquery
+            .as_ref()
+            .filter(|_| {
+                self.analytics_scope() == crate::config::BIGQUERY_EXPORT_SCOPE
+                    && self.token_source == UpstreamTokenSource::Config
+                    && self.admin_base_url.as_ref() == "https://analyticsadmin.googleapis.com"
+            })
+            .ok_or_else(|| {
+                AnalyticsError::policy_denied("bigquery_disabled", "query_bigquery_export")
+            })?;
+        let plan = client.plan(args)?;
+        let token = self.access_token().await?;
+        client.query(plan, &token).await
     }
 
     pub async fn list_bigquery_links(
@@ -924,6 +1096,54 @@ impl AnalyticsApiClient {
         self.send_json(api, request).await
     }
 
+    #[cfg(test)]
+    pub(crate) fn install_mutation_fixture(&mut self, requests: MutationFixtureRequests) {
+        assert!(self.mutation_http.is_some());
+        self.mutation_fixture_requests = Some(requests);
+    }
+
+    pub(crate) async fn apply_approved_mutation(
+        &self,
+        approved: crate::mutations::ApprovedMutation,
+    ) -> Result<Value, AnalyticsError> {
+        let plan = approved.into_plan();
+        let client = self
+            .mutation_http
+            .as_ref()
+            .filter(|_| {
+                self.analytics_scope() == crate::config::ANALYTICS_EDIT_SCOPE
+                    && self.token_source == UpstreamTokenSource::Config
+                    && self.admin_base_url.as_ref() == "https://analyticsadmin.googleapis.com"
+            })
+            .ok_or_else(|| AnalyticsError::policy_denied("mutation_disabled", &plan.tool))?;
+        // Unit-test-only dispatch replaces credential resolution and network I/O,
+        // after the same capability, scope and fixed-origin checks as production.
+        #[cfg(test)]
+        if let Some(requests) = &self.mutation_fixture_requests {
+            return dispatch_mutation(
+                client,
+                &plan,
+                "fixture-only",
+                self.quota_project.as_deref(),
+                |builder| {
+                    requests.lock().unwrap().push(builder.build().unwrap());
+                    let name = format!("{}/{}/456", plan.parent, plan.collection);
+                    std::future::ready(Ok(json!({"name":name})))
+                },
+            )
+            .await;
+        }
+        let token = self.access_token().await?;
+        dispatch_mutation(
+            client,
+            &plan,
+            &token,
+            self.quota_project.as_deref(),
+            mutation_response,
+        )
+        .await
+    }
+
     async fn post_json(
         &self,
         api: &'static str,
@@ -945,11 +1165,45 @@ impl AnalyticsApiClient {
         self.send_json(api, request).await
     }
 
+    #[cfg(test)]
+    pub(crate) fn install_report_fixture(&mut self, origin: &str) {
+        let origin = Url::parse(origin).unwrap();
+        assert_eq!(origin.scheme(), "http");
+        assert_eq!(origin.host_str(), Some("127.0.0.1"));
+        assert!(origin.port().is_some());
+        self.report_fixture_origin = Some(origin);
+        self.http = Client::builder()
+            .no_proxy()
+            .redirect(reqwest::redirect::Policy::none())
+            .timeout(Duration::from_secs(2))
+            .build()
+            .unwrap();
+    }
+
     async fn send_json(
         &self,
         api: &'static str,
         request: RequestBuilder,
     ) -> Result<Value, AnalyticsError> {
+        #[cfg(test)]
+        let response = if let Some(origin) = &self.report_fixture_origin {
+            let mut request = request.build().map_err(AnalyticsError::Transport)?;
+            let url = request.url();
+            assert_eq!(url.scheme(), "https");
+            assert_eq!(url.host_str(), Some("analyticsdata.googleapis.com"));
+            assert_eq!(request.method(), Method::POST);
+            assert_eq!(url.path(), "/v1beta/properties/42:runReport");
+            let mut destination = origin.clone();
+            destination.set_path(url.path());
+            destination.set_query(url.query());
+            *request.url_mut() = destination;
+            // Execute only the explicitly installed loopback fixture.
+            self.http.execute(request).await
+        } else {
+            request.send().await
+        }
+        .map_err(AnalyticsError::Transport)?;
+        #[cfg(not(test))]
         let response = request.send().await.map_err(AnalyticsError::Transport)?;
         let status = response.status();
         let bytes = response.bytes().await.map_err(AnalyticsError::Transport)?;
@@ -988,14 +1242,24 @@ impl AnalyticsApiClient {
             .clamp(1, self.default_max_pages.max(1))
     }
 
-    async fn token_provider(&self) -> Result<Arc<dyn TokenProvider>, AnalyticsError> {
+    async fn token_provider(&self) -> Result<Arc<AccessTokenCredentials>, AnalyticsError> {
         let provider = self
             .token_provider
             .get_or_try_init(|| async {
                 match &self.auth_mode {
-                    UpstreamAuthMode::Adc => gcp_auth::provider()
-                        .await
-                        .map_err(|err| AnalyticsError::AuthBootstrap(err.to_string())),
+                    UpstreamAuthMode::RequestHeaderOnly => Err(
+                        AnalyticsError::missing_request_access_token(self.token_header.to_string()),
+                    ),
+                    UpstreamAuthMode::Adc => Builder::default()
+                        .with_scopes(self.analytics_scope.split_whitespace())
+                        .build_access_token_credentials()
+                        .map(Arc::new)
+                        .map_err(|_| {
+                            AnalyticsError::AuthBootstrap(
+                                "Google application default credentials initialization failed"
+                                    .to_string(),
+                            )
+                        }),
                     UpstreamAuthMode::AuthorizedUserAdcFile(_) => Err(
                         AnalyticsError::AuthBootstrap(
                             "server-specific authorized-user ADC is handled by the toolkit refresh-token provider".to_string(),
@@ -1023,7 +1287,11 @@ impl AnalyticsApiClient {
             ));
         };
 
-        let scopes = vec![self.analytics_scope.as_ref().to_string()];
+        let scopes = self
+            .analytics_scope
+            .split_whitespace()
+            .map(str::to_string)
+            .collect();
         let adc = match google_authorized_user_adc_from_file(path, scopes) {
             Ok(adc) => adc,
             Err(err) if google_adc_file_missing(&err) => return Ok(None),
@@ -1073,10 +1341,15 @@ impl AnalyticsApiClient {
 
     async fn configured_access_token(&self) -> Result<String, AnalyticsError> {
         match &self.auth_mode {
+            UpstreamAuthMode::RequestHeaderOnly => Err(
+                AnalyticsError::missing_request_access_token(self.token_header.to_string()),
+            ),
             UpstreamAuthMode::Adc => {
                 let provider = self.token_provider().await?;
-                let token = provider.token(&[self.analytics_scope.as_ref()]).await?;
-                Ok(token.as_str().to_string())
+                let token = provider.access_token().await.map_err(|_| {
+                    AnalyticsError::TokenProvider("Google ADC token acquisition failed".to_string())
+                })?;
+                validate_adc_access_token(token.token)
             }
             UpstreamAuthMode::AuthorizedUserAdcFile(path) => {
                 let provider = self.authorized_user_adc_provider().await?.ok_or_else(|| {
@@ -1167,6 +1440,121 @@ impl AnalyticsApiClient {
             value: access_token,
             refresh_after: Instant::now() + Duration::from_secs(refresh_in),
         })
+    }
+}
+
+// Do not echo provider messages: change-history errors can include actor email
+// filters or sensitive configuration data. Retain useful status-level guidance.
+async fn dispatch_mutation<F, Fut>(
+    client: &Client,
+    plan: &crate::mutations::MutationPlan,
+    token: &str,
+    quota_project: Option<&str>,
+    mut dispatch: F,
+) -> Result<Value, AnalyticsError>
+where
+    F: FnMut(RequestBuilder) -> Fut,
+    Fut: Future<Output = Result<Value, AnalyticsError>>,
+{
+    let url = format!(
+        "https://analyticsadmin.googleapis.com/{}/{}/{}",
+        plan.version, plan.parent, plan.collection
+    );
+    let mut request = client.post(&url).bearer_auth(token).json(&plan.body);
+    if let Some(project) = quota_project {
+        request = request.header("x-goog-user-project", project);
+    }
+    // No retry or redirect: a transport failure after submission is ambiguous.
+    let created =
+        dispatch(request)
+            .await
+            .map_err(|err| AnalyticsError::MutationOutcomeUnknown {
+                status: err.status_code(),
+            })?;
+    let prefix = format!("{}/{}/", plan.parent, plan.collection);
+    let name = created
+        .get("name")
+        .and_then(Value::as_str)
+        .filter(|name| {
+            name.strip_prefix(&prefix).is_some_and(|id| {
+                !id.is_empty()
+                    && id.len() <= 128
+                    && id
+                        .bytes()
+                        .all(|b| b.is_ascii_alphanumeric() || b == b'_' || b == b'-')
+            })
+        })
+        .ok_or(AnalyticsError::MutationOutcomeUnknown { status: None })?;
+    let mut readback = client
+        .get(format!(
+            "https://analyticsadmin.googleapis.com/{}/{}",
+            plan.version, name
+        ))
+        .bearer_auth(token);
+    if let Some(project) = quota_project {
+        readback = readback.header("x-goog-user-project", project);
+    }
+    let verified = match dispatch(readback).await {
+        Ok(value) if value.get("name").and_then(Value::as_str) == Some(name) => Some(value),
+        _ => None,
+    };
+    // Never convert a successful POST into a retryable create error merely
+    // because the readback failed. Return the exact created resource.
+    Ok(json!({
+        "resource_name": name,
+        "created": created,
+        "readback_verified": verified.is_some(),
+        "readback": verified,
+        "retry_safe": false
+    }))
+}
+
+async fn mutation_response(request: RequestBuilder) -> Result<Value, AnalyticsError> {
+    const MAX_RESPONSE_BYTES: usize = 256 * 1024;
+    let mut response = request.send().await.map_err(|_| {
+        AnalyticsError::Internal(
+            "GA4 mutation outcome may be uncertain; inspect the resource before retrying"
+                .to_string(),
+        )
+    })?;
+    let status = response.status();
+    if !status.is_success() {
+        return Err(AnalyticsError::UpstreamApi {
+            status: status.as_u16(),
+            message: "Google rejected or did not confirm the operation; inspect before retrying"
+                .to_string(),
+        });
+    }
+    let mut bytes = Vec::new();
+    while let Some(chunk) = response.chunk().await.map_err(|_| {
+        AnalyticsError::Internal(
+            "GA4 response interrupted; inspect the resource before retrying".to_string(),
+        )
+    })? {
+        if bytes.len().saturating_add(chunk.len()) > MAX_RESPONSE_BYTES {
+            return Err(AnalyticsError::Internal(
+                "GA4 response exceeded the mutation response bound; inspect before retrying"
+                    .to_string(),
+            ));
+        }
+        bytes.extend_from_slice(&chunk);
+    }
+    serde_json::from_slice(&bytes).map_err(|_| {
+        AnalyticsError::Internal(
+            "GA4 returned an invalid response; inspect the resource before retrying".to_string(),
+        )
+    })
+}
+
+fn change_history_rejection_message(status: u16) -> &'static str {
+    match status {
+        400 => "Google rejected the change-history filters or page token",
+        401 => "Google rejected the access token; authenticate again",
+        403 => "Google denied account access or the analytics.edit scope",
+        404 => "Google could not find the requested account or property",
+        429 => "Google change-history quota exhausted; retry with backoff",
+        500..=599 => "Google change-history service unavailable; retry with backoff",
+        _ => "change-history request rejected by Google",
     }
 }
 
@@ -1396,7 +1784,7 @@ fn validate_oauth_token_uri(token_uri: &str) -> Result<(), AnalyticsError> {
     Ok(())
 }
 
-fn parse_request_token_header_value(
+pub(crate) fn parse_request_token_header_value(
     raw_value: Option<&str>,
     header_name: &str,
 ) -> Result<Option<String>, AnalyticsError> {
@@ -1406,6 +1794,15 @@ fn parse_request_token_header_value(
     normalize_request_token_value(value, header_name)
         .map(Some)
         .map_err(|message| AnalyticsError::malformed_request_access_token(header_name, message))
+}
+
+fn validate_adc_access_token(token: String) -> Result<String, AnalyticsError> {
+    if token.is_empty() || !token.bytes().all(|byte| (0x21..=0x7e).contains(&byte)) {
+        return Err(AnalyticsError::TokenProvider(
+            "Google ADC returned an invalid access token".to_string(),
+        ));
+    }
+    Ok(token)
 }
 
 fn normalize_request_token_value(raw_value: &str, header_name: &str) -> Result<String, String> {
@@ -1887,6 +2284,21 @@ pub(crate) fn sort_object(value: Value) -> Value {
     }
 }
 
+// Request-only credentials must never inherit an unrelated local ADC quota project.
+fn select_quota_project(
+    token_source: UpstreamTokenSource,
+    configured: Option<String>,
+    adc: impl FnOnce() -> Option<String>,
+) -> Option<String> {
+    configured.or_else(|| {
+        if token_source == UpstreamTokenSource::RequestHeader {
+            None
+        } else {
+            adc()
+        }
+    })
+}
+
 fn adc_quota_project_id_for_auth_mode(
     auth_mode: &UpstreamAuthMode,
     shared_adc: bool,
@@ -1894,7 +2306,9 @@ fn adc_quota_project_id_for_auth_mode(
     let path = match auth_mode {
         UpstreamAuthMode::AuthorizedUserAdcFile(path) => Some(path.clone()),
         UpstreamAuthMode::Adc if shared_adc => conventional_adc_credentials_path(),
-        UpstreamAuthMode::Adc | UpstreamAuthMode::OAuthRefresh(_) => None,
+        UpstreamAuthMode::Adc
+        | UpstreamAuthMode::RequestHeaderOnly
+        | UpstreamAuthMode::OAuthRefresh(_) => None,
     }?;
     let raw = read_adc_file(&path)?;
     parse_adc_quota_project_id(&raw)
@@ -1932,6 +2346,164 @@ mod tests {
     use std::time::{SystemTime, UNIX_EPOCH};
 
     use super::*;
+
+    #[tokio::test]
+    async fn mutation_dispatch_fixture_checks_exact_google_requests() {
+        use crate::mutations::{AnnotationArgs, CustomDimensionArgs, KeyEventArgs};
+
+        let annotation: AnnotationArgs = serde_json::from_value(json!({
+            "property_id": 123, "title": "Release", "color": "BLUE",
+            "start_date": "2026-11-27"
+        }))
+        .unwrap();
+        let dimension: CustomDimensionArgs = serde_json::from_value(json!({
+            "property_id": 123, "parameter_name": "campaign_code",
+            "display_name": "Campaign code", "scope": "EVENT"
+        }))
+        .unwrap();
+        let event: KeyEventArgs = serde_json::from_value(json!({
+            "property_id": 123, "event_name": "purchase",
+            "counting_method": "ONCE_PER_EVENT"
+        }))
+        .unwrap();
+        let cases = [
+            (
+                annotation.plan().unwrap(),
+                "v1alpha/reportingDataAnnotations",
+                json!({"title":"Release","color":"BLUE","annotationDate":{"year":2026,"month":11,"day":27}}),
+            ),
+            (
+                dimension.plan().unwrap(),
+                "v1beta/customDimensions",
+                json!({"parameterName":"campaign_code","displayName":"Campaign code","scope":"EVENT"}),
+            ),
+            (
+                event.plan().unwrap(),
+                "v1beta/keyEvents",
+                json!({"eventName":"purchase","countingMethod":"ONCE_PER_EVENT"}),
+            ),
+        ];
+        let client = Client::new();
+        for (plan, endpoint, expected_body) in cases {
+            let (version, collection) = endpoint.split_once('/').unwrap();
+            let name = format!("properties/123/{collection}/456");
+            let mut calls = 0;
+            let result = dispatch_mutation(
+                &client,
+                &plan,
+                "fixture-only",
+                Some("fixture-project"),
+                |builder| {
+                    let request = builder.build().unwrap();
+                    calls += 1;
+                    assert_eq!(request.url().scheme(), "https");
+                    assert_eq!(
+                        request.url().host_str(),
+                        Some("analyticsadmin.googleapis.com")
+                    );
+                    assert_eq!(request.headers()["authorization"], "Bearer fixture-only");
+                    assert_eq!(request.headers()["x-goog-user-project"], "fixture-project");
+                    if calls == 1 {
+                        assert_eq!(request.method(), Method::POST);
+                        assert_eq!(
+                            request.url().path(),
+                            format!("/{version}/properties/123/{collection}")
+                        );
+                        let body = request.body().unwrap().as_bytes().unwrap();
+                        assert_eq!(
+                            serde_json::from_slice::<Value>(body).unwrap(),
+                            expected_body
+                        );
+                    } else {
+                        assert_eq!(calls, 2);
+                        assert_eq!(request.method(), Method::GET);
+                        assert_eq!(request.url().path(), format!("/{version}/{name}"));
+                        assert!(request.body().is_none());
+                    }
+                    std::future::ready(Ok(json!({"name":name})))
+                },
+            )
+            .await
+            .unwrap();
+            assert_eq!(calls, 2);
+            assert_eq!(result["resource_name"], name);
+            assert_eq!(result["readback_verified"], true);
+            assert_eq!(result["retry_safe"], false);
+        }
+    }
+
+    #[tokio::test]
+    async fn mutation_dispatch_fixture_never_retries_or_reads_untrusted_names() {
+        let args: crate::mutations::KeyEventArgs = serde_json::from_value(json!({
+            "property_id": 123, "event_name": "purchase",
+            "counting_method": "ONCE_PER_EVENT"
+        }))
+        .unwrap();
+        let plan = args.plan().unwrap();
+        let client = Client::new();
+        for name in [
+            None,
+            Some("properties/999/keyEvents/456"),
+            Some("properties/123/keyEvents/../456"),
+            Some("properties/123/keyEvents/456?x=y"),
+        ] {
+            let mut calls = 0;
+            let result = dispatch_mutation(&client, &plan, "fixture-only", None, |builder| {
+                calls += 1;
+                assert_eq!(builder.build().unwrap().method(), Method::POST);
+                std::future::ready(match name {
+                    Some(name) => Ok(json!({"name":name})),
+                    None => Err(AnalyticsError::Internal("fixture interruption".into())),
+                })
+            })
+            .await;
+            let error = result.unwrap_err();
+            assert_eq!(error.code(), "MUTATION_OUTCOME_UNKNOWN");
+            assert_eq!(calls, 1);
+        }
+        for status in [429, 500, 503] {
+            let mut calls = 0;
+            let error = dispatch_mutation(&client, &plan, "fixture-only", None, |builder| {
+                calls += 1;
+                assert_eq!(builder.build().unwrap().method(), Method::POST);
+                std::future::ready(Err(AnalyticsError::UpstreamApi {
+                    status,
+                    message: "fixture provider rejection".into(),
+                }))
+            })
+            .await
+            .unwrap_err();
+            assert_eq!(calls, 1);
+            let payload = crate::contract::error(error, 0).structured_content.unwrap();
+            assert_eq!(payload["ok"], false);
+            assert_eq!(payload["error"]["code"], "MUTATION_OUTCOME_UNKNOWN");
+            assert_eq!(payload["error"]["reason"], "mutation_outcome_unknown");
+            assert_eq!(payload["error"]["status_code"], status);
+            assert_eq!(payload["error"]["detail"], "retry_safe=false");
+            assert!(
+                payload["error"]["hint"]
+                    .as_str()
+                    .unwrap()
+                    .starts_with("Do not automatically resubmit.")
+            );
+        }
+        let mut calls = 0;
+        let result = dispatch_mutation(&client, &plan, "fixture-only", None, |builder| {
+            calls += 1;
+            let request = builder.build().unwrap();
+            std::future::ready(if request.method() == Method::POST {
+                Ok(json!({"name":"properties/123/keyEvents/456"}))
+            } else {
+                Err(AnalyticsError::Internal("fixture readback failure".into()))
+            })
+        })
+        .await
+        .unwrap();
+        assert_eq!(calls, 2);
+        assert_eq!(result["readback_verified"], false);
+        assert_eq!(result["retry_safe"], false);
+        assert_eq!(result["resource_name"], "properties/123/keyEvents/456");
+    }
 
     #[test]
     fn google_api_failure_classifies_structured_permissions_and_quota() {
@@ -2332,6 +2904,80 @@ mod tests {
         root.join(name)
     }
 
+    #[tokio::test]
+    async fn request_only_runtime_never_loads_or_probes_configured_credentials() {
+        let absent = std::env::temp_dir().join(uuid::Uuid::new_v4().to_string());
+        let settings = Settings {
+            analytics_scope: crate::config::DEFAULT_ANALYTICS_SCOPE.to_owned(),
+            admin_base_url: "https://analyticsadmin.googleapis.com".to_owned(),
+            data_base_url: "https://analyticsdata.googleapis.com".to_owned(),
+            http_timeout: Duration::from_secs(1),
+            max_page_size: 10,
+            max_pages: 1,
+            user_agent: "ga4-request-only-fixture".to_owned(),
+            oauth_client_secret_json: Some(absent.to_string_lossy().into_owned()),
+            oauth_refresh_token: Some("offline-fixture-only".to_owned()),
+            upstream_token_source: UpstreamTokenSource::RequestHeader,
+            upstream_token_header: "x-google-token".to_owned(),
+            quota_project: None,
+            shared_adc: true,
+            scratchpad_session_ttl: Duration::from_secs(60),
+            scratchpad_max_sessions: 1,
+            scratchpad_max_tables_per_session: 1,
+            scratchpad_max_rows_per_session: 10,
+            scratchpad_max_memory_mb: 128,
+            scratchpad_query_timeout: Duration::from_secs(1),
+            scratchpad_max_sql_bytes: 4096,
+            capability_profile: crate::config::CapabilityProfile::ReadOnly,
+            print_tools: false,
+            print_tool_schema: false,
+            command: None,
+        };
+
+        let client = AnalyticsApiClient::from_settings(&settings).await.unwrap();
+        assert_eq!(client.auth_source(), AuthSource::RequestHeaderOnly);
+        assert_eq!(client.quota_project(), None);
+        assert!(client.verify_config_token().await.is_err());
+        assert!(client.access_token().await.is_err());
+        assert!(client.token_provider.get().is_none());
+        assert!(client.oauth_token_provider.get().is_none());
+        assert!(client.cached_oauth_token.read().await.is_none());
+
+        // Explicit local diagnostics still detect broken configured OAuth.
+        assert!(
+            AnalyticsApiClient::from_settings_for_config_probe(&settings)
+                .await
+                .is_err()
+        );
+        let mut fallback = settings;
+        fallback.upstream_token_source = UpstreamTokenSource::RequestHeaderOrConfig;
+        assert!(AnalyticsApiClient::from_settings(&fallback).await.is_err());
+    }
+
+    #[test]
+    fn request_only_quota_never_uses_ambient_adc() {
+        assert_eq!(
+            select_quota_project(UpstreamTokenSource::RequestHeader, None, || {
+                panic!("request-only mode must not consult ADC")
+            }),
+            None
+        );
+        assert_eq!(
+            select_quota_project(
+                UpstreamTokenSource::RequestHeader,
+                Some("operator-project".to_owned()),
+                || panic!("explicit project must not consult ADC"),
+            ),
+            Some("operator-project".to_owned())
+        );
+        assert_eq!(
+            select_quota_project(UpstreamTokenSource::Config, None, || {
+                Some("local-adc-project".to_owned())
+            }),
+            Some("local-adc-project".to_owned())
+        );
+    }
+
     #[test]
     fn parses_adc_quota_project_id_without_exposing_credentials() {
         assert_eq!(
@@ -2349,11 +2995,38 @@ mod tests {
     }
 
     #[test]
+    fn change_history_rejections_preserve_status_guidance_without_raw_provider_data() {
+        assert!(change_history_rejection_message(403).contains("analytics.edit"));
+        assert!(change_history_rejection_message(400).contains("filters or page token"));
+        assert!(change_history_rejection_message(429).contains("backoff"));
+        assert!(change_history_rejection_message(503).contains("unavailable"));
+    }
+
+    #[test]
     fn parse_https_upstream_url_rejects_cleartext_http() {
         let err = parse_https_upstream_url("http://analyticsdata.googleapis.com/v1beta")
             .expect_err("cleartext upstream request URL should fail");
         assert_eq!(err.code(), "INVALID_PARAMS");
         assert!(err.to_string().contains("https"));
+    }
+
+    #[test]
+    fn adc_token_validation_rejects_malformed_credentials_without_disclosing_them() {
+        let valid = "ya29.synthetic-token";
+        assert_eq!(validate_adc_access_token(valid.to_string()).unwrap(), valid);
+        for invalid in [
+            "",
+            "secret with spaces",
+            "secret\nvalue",
+            "secret\rvalue",
+            "é",
+        ] {
+            let error = validate_adc_access_token(invalid.to_string()).unwrap_err();
+            assert_eq!(
+                error.to_string(),
+                "token provider error: Google ADC returned an invalid access token"
+            );
+        }
     }
 
     #[test]

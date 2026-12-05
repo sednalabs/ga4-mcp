@@ -10,6 +10,8 @@ use anyhow::{Result, anyhow};
 use clap::{Args, Parser, Subcommand, ValueEnum};
 
 pub const DEFAULT_ANALYTICS_SCOPE: &str = "https://www.googleapis.com/auth/analytics.readonly";
+pub const BIGQUERY_EXPORT_SCOPE: &str = "https://www.googleapis.com/auth/analytics.readonly https://www.googleapis.com/auth/bigquery.readonly";
+pub const ANALYTICS_EDIT_SCOPE: &str = "https://www.googleapis.com/auth/analytics.edit";
 const DEFAULT_ADMIN_BASE_URL: &str = "https://analyticsadmin.googleapis.com";
 const DEFAULT_DATA_BASE_URL: &str = "https://analyticsdata.googleapis.com";
 const DEFAULT_HTTP_TIMEOUT_MS: u64 = 15_000;
@@ -29,6 +31,9 @@ const DEFAULT_SCRATCHPAD_MAX_SQL_BYTES: usize = 65_536;
 pub enum CapabilityProfile {
     ReadOnly,
     Scratchpad,
+    Audit,
+    BigQuery,
+    Mutation,
 }
 
 impl CapabilityProfile {
@@ -36,14 +41,29 @@ impl CapabilityProfile {
         match self {
             Self::ReadOnly => "read_only",
             Self::Scratchpad => "scratchpad",
+            Self::Audit => "audit",
+            Self::BigQuery => "bigquery",
+            Self::Mutation => "mutation",
         }
     }
 
     pub fn allows_tool(self, tool_name: &str) -> bool {
-        match self {
-            Self::ReadOnly => !tool_name.starts_with("scratchpad_"),
-            Self::Scratchpad => true,
+        if tool_name == "query_bigquery_export" {
+            return self == Self::BigQuery;
         }
+        if matches!(
+            tool_name,
+            "create_reporting_data_annotation" | "create_custom_dimension" | "create_key_event"
+        ) {
+            return self == Self::Mutation;
+        }
+        if tool_name == "search_change_history_events" {
+            return self == Self::Audit;
+        }
+        if tool_name.starts_with("scratchpad_") {
+            return self == Self::Scratchpad;
+        }
+        true
     }
 }
 
@@ -396,6 +416,35 @@ impl Settings {
             return Err(anyhow!("analytics scope must not be empty"));
         }
 
+        if cli.capability_profile == CapabilityProfile::Audit
+            && analytics_scope != ANALYTICS_EDIT_SCOPE
+        {
+            return Err(anyhow!(
+                "audit profile requires explicit GOOGLE_ANALYTICS_MCP_SCOPE={ANALYTICS_EDIT_SCOPE}"
+            ));
+        }
+
+        if cli.capability_profile == CapabilityProfile::BigQuery
+            && (analytics_scope != BIGQUERY_EXPORT_SCOPE
+                || cli.upstream_token_source != UpstreamTokenSource::Config
+                || cli.admin_base_url.trim_end_matches('/') != DEFAULT_ADMIN_BASE_URL
+                || cli.data_base_url.trim_end_matches('/') != DEFAULT_DATA_BASE_URL)
+        {
+            return Err(anyhow!(
+                "bigquery profile requires the exact analytics.readonly and bigquery.readonly scopes, configured credentials and official Google API origins"
+            ));
+        }
+
+        if cli.capability_profile == CapabilityProfile::Mutation
+            && (analytics_scope != ANALYTICS_EDIT_SCOPE
+                || cli.upstream_token_source != UpstreamTokenSource::Config
+                || cli.admin_base_url.trim_end_matches('/') != DEFAULT_ADMIN_BASE_URL)
+        {
+            return Err(anyhow!(
+                "mutation profile requires analytics.edit, config-only credentials and the official Admin API origin"
+            ));
+        }
+
         if cli.http_timeout_ms == 0 {
             return Err(anyhow!("http timeout must be greater than zero"));
         }
@@ -684,6 +733,58 @@ mod tests {
         assert!(CapabilityProfile::ReadOnly.allows_tool("run_conversions_report"));
         assert!(!CapabilityProfile::ReadOnly.allows_tool("scratchpad_query"));
         assert!(CapabilityProfile::Scratchpad.allows_tool("scratchpad_query"));
+    }
+
+    #[test]
+    fn audit_profile_requires_explicit_edit_scope_and_is_separate() {
+        let mut cli = sample_cli();
+        cli.capability_profile = CapabilityProfile::Audit;
+        assert!(Settings::from_cli(cli.clone()).is_err());
+        cli.analytics_scope = ANALYTICS_EDIT_SCOPE.to_string();
+        assert!(Settings::from_cli(cli).is_ok());
+        for profile in [CapabilityProfile::ReadOnly, CapabilityProfile::Scratchpad] {
+            assert!(!profile.allows_tool("search_change_history_events"));
+        }
+        assert!(CapabilityProfile::Audit.allows_tool("search_change_history_events"));
+        assert!(CapabilityProfile::Audit.allows_tool("run_report"));
+        assert!(!CapabilityProfile::Audit.allows_tool("scratchpad_query"));
+    }
+
+    #[test]
+    fn mutation_profile_requires_edit_scope_and_config_credentials() {
+        let mut cli = sample_cli();
+        cli.capability_profile = CapabilityProfile::Mutation;
+        assert!(Settings::from_cli(cli.clone()).is_err());
+        cli.analytics_scope = ANALYTICS_EDIT_SCOPE.to_string();
+        cli.upstream_token_source = UpstreamTokenSource::Config;
+        assert!(Settings::from_cli(cli.clone()).is_ok());
+        cli.admin_base_url = format!("{DEFAULT_ADMIN_BASE_URL}/");
+        let settings =
+            Settings::from_cli(cli.clone()).expect("official origin with trailing slash");
+        assert_eq!(settings.admin_base_url, DEFAULT_ADMIN_BASE_URL);
+        cli.upstream_token_source = UpstreamTokenSource::RequestHeader;
+        assert!(Settings::from_cli(cli.clone()).is_err());
+        cli.upstream_token_source = UpstreamTokenSource::Config;
+        cli.admin_base_url = "https://elsewhere.example".to_string();
+        assert!(Settings::from_cli(cli).is_err());
+        for name in [
+            "create_reporting_data_annotation",
+            "create_custom_dimension",
+            "create_key_event",
+        ] {
+            for profile in [
+                CapabilityProfile::ReadOnly,
+                CapabilityProfile::Scratchpad,
+                CapabilityProfile::Audit,
+                CapabilityProfile::BigQuery,
+            ] {
+                assert!(!profile.allows_tool(name));
+            }
+            assert!(CapabilityProfile::Mutation.allows_tool(name));
+        }
+        assert!(!CapabilityProfile::Mutation.allows_tool("scratchpad_query"));
+        assert!(!CapabilityProfile::Mutation.allows_tool("query_bigquery_export"));
+        assert!(!CapabilityProfile::Mutation.allows_tool("search_change_history_events"));
     }
 
     #[test]

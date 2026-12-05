@@ -20,6 +20,23 @@ jobs:
         # actions/checkout v6
         uses: actions/checkout@df4cb1c069e1874edd31b4311f1884172cec0e10
 
+      - name: Install pinned Rust toolchain
+        # dtolnay/rust-toolchain 1.100.0
+        uses: dtolnay/rust-toolchain@29eef336d9b2848a0b548edc03f92a220660cdb8
+        with:
+          toolchain: 1.100.0
+          components: rustfmt, clippy
+
+      - name: Compiler version
+        run: rustc --version
+
+      - name: Verify locked resolution (print proposed lock diff on failure)
+        run: |
+          if ! cargo metadata --locked --format-version 1 >/dev/null; then
+            cargo metadata --format-version 1 >/dev/null && git diff -- Cargo.lock
+            exit 1
+          fi
+
       - name: Format check
         run: cargo fmt --all --check
 
@@ -29,8 +46,137 @@ jobs:
       - name: Unit and integration tests
         run: cargo test --locked
 
-      - name: Print tool inventory
+      - name: Qualify native candidate configuration and release containment
         run: |
           set -euo pipefail
-          cargo run --locked --bin ga4-mcp -- --print-tools > /tmp/tools.json
-          test -s /tmp/tools.json
+          cargo build --locked --bin ga4-mcp-http
+          if GA4_MCP_NATIVE_OAUTH_CANDIDATE_CONFIG=/nonexistent target/debug/ga4-mcp-http > /tmp/native-release.log 2>&1; then
+            exit 1
+          fi
+          grep -F 'native OAuth candidate is not included' /tmp/native-release.log
+          cargo test --locked --features native-oauth-candidate --lib native_candidate::tests
+          cargo build --locked --features native-oauth-candidate --bin ga4-mcp-http
+          if GA4_MCP_NATIVE_OAUTH_CANDIDATE_CONFIG=/nonexistent target/debug/ga4-mcp-http > /tmp/native-candidate.log 2>&1; then
+            exit 1
+          fi
+          grep -F 'native candidate requires the fixed custody configuration path' /tmp/native-candidate.log
+          if GA4_MCP_NATIVE_OAUTH_CANDIDATE_CONFIG=/run/ga4-native-oauth/config.json target/debug/ga4-mcp-http > /tmp/native-custody.log 2>&1; then
+            exit 1
+          fi
+          grep -F 'native candidate custody directory unavailable' /tmp/native-custody.log
+
+      - name: Provision isolated PostgreSQL quota fixture
+        run: |
+          set -euo pipefail
+          sudo systemctl start postgresql
+          sudo -u postgres psql -v ON_ERROR_STOP=1 <<'SQL'
+          DO $fixture$ BEGIN
+              IF NOT EXISTS (SELECT 1 FROM pg_roles WHERE rolname = 'runner') THEN
+                  CREATE ROLE runner LOGIN;
+              END IF;
+          END $fixture$;
+          ALTER ROLE runner LOGIN NOSUPERUSER NOCREATEDB NOCREATEROLE NOREPLICATION NOBYPASSRLS;
+          CREATE ROLE ga4_mcp_quota_runtime NOLOGIN;
+          CREATE ROLE ga4_mcp_oauth_runtime NOLOGIN;
+          GRANT ga4_mcp_quota_runtime, ga4_mcp_oauth_runtime TO runner;
+          CREATE DATABASE ga4_quota_fixture;
+          SQL
+          sudo -u postgres psql -v ON_ERROR_STOP=1 -d ga4_quota_fixture -c 'GRANT EXECUTE ON FUNCTION pg_catalog.pg_control_system() TO runner'
+          sudo -u postgres psql -v ON_ERROR_STOP=1 -d ga4_quota_fixture -f deploy/postgres/ga4-read-quota.sql
+          sudo -u postgres psql -v ON_ERROR_STOP=1 -d ga4_quota_fixture -f deploy/postgres/ga4-scratchpad-shards.sql
+          sudo -u postgres psql -v ON_ERROR_STOP=1 -d ga4_quota_fixture \
+            -c 'INSERT INTO ga4_mcp_quota.policy (max_global, max_per_principal) VALUES (3, 2)'
+          sudo -u postgres psql -v ON_ERROR_STOP=1 -d ga4_quota_fixture \
+            -c 'INSERT INTO ga4_mcp_quota.scratchpad_policy (shards, max_global, max_per_principal, ttl_seconds) VALUES (2, 6, 1, 60)'
+          sudo -u postgres psql -v ON_ERROR_STOP=1 -d ga4_quota_fixture -f deploy/postgres/ga4-native-oauth-custody.sql
+          sudo -u postgres psql -v ON_ERROR_STOP=1 -d ga4_quota_fixture -f deploy/postgres/ga4-native-oauth-browser-custody.sql
+          sudo -u postgres psql -v ON_ERROR_STOP=1 -d ga4_quota_fixture \
+            -c 'INSERT INTO ga4_mcp_oauth.policy (max_grants) VALUES (16); INSERT INTO ga4_mcp_oauth.native_state DEFAULT VALUES; INSERT INTO ga4_mcp_oauth.browser_state DEFAULT VALUES'
+          cluster_id="$(sudo -u postgres psql -At -c 'SELECT system_identifier FROM pg_control_system()')"
+          [[ "$cluster_id" =~ ^[0-9]+$ ]]
+          echo "GA4_MCP_QUOTA_FIXTURE_CLUSTER_ID=$cluster_id" >> "$GITHUB_ENV"
+
+      - name: Qualify shared quota through independent TLS routers and process
+        env:
+          GA4_MCP_QUOTA_PG_FIXTURE: "1"
+        run: |
+          set -euo pipefail
+          cargo test --locked --lib hosted_scratchpad::tests::actual_tls_dispatch_isolates_verified_principals_and_rejects_limit_changes -- --exact | tee quota-fixture.log
+          grep -F '1 passed; 0 failed' quota-fixture.log
+
+      - name: Qualify encrypted native OAuth custody and signed browser dispatch
+        env:
+          GA4_MCP_OAUTH_PG_FIXTURE: "1"
+        run: |
+          set -euo pipefail
+          cargo test --locked --lib google_native_oauth::pg_refresh::tests::independent_custody_connections_fence_rotation_crash_and_revocation -- --exact --ignored | tee oauth-pg.log
+          grep -F '1 passed; 0 failed' oauth-pg.log
+          cargo test --locked --lib google_native_oauth::tests::signed_google_callback -- --exact | tee oauth-browser-pg.log
+          grep -F '1 passed; 0 failed' oauth-browser-pg.log
+          # New isolated run: operator resets only the disposable fixture, not production.
+          sudo -u postgres psql -v ON_ERROR_STOP=1 -d ga4_quota_fixture \
+            -c 'TRUNCATE ga4_mcp_oauth.refresh_grant, ga4_mcp_oauth.native_state, ga4_mcp_oauth.browser_state, ga4_mcp_quota.principal_usage; INSERT INTO ga4_mcp_oauth.native_state DEFAULT VALUES; INSERT INTO ga4_mcp_oauth.browser_state DEFAULT VALUES; UPDATE ga4_mcp_quota.policy SET window_index = -1, used = 0'
+          GA4_MCP_NATIVE_QUOTA_FIXTURE=1 GA4_MCP_QUOTA_PG_FIXTURE=1 \
+            cargo test --locked --lib google_native_oauth::tests::signed_google_callback -- --exact | tee oauth-quota-pg.log
+          grep -F '1 passed; 0 failed' oauth-quota-pg.log
+          # The following fixture uses a distinct native policy and starts
+          # from a clean operator-owned row. This is the isolated CI database.
+          sudo -u postgres psql -v ON_ERROR_STOP=1 -d ga4_quota_fixture \
+            -c 'TRUNCATE ga4_mcp_oauth.refresh_grant, ga4_mcp_oauth.native_state, ga4_mcp_oauth.browser_state; INSERT INTO ga4_mcp_oauth.native_state DEFAULT VALUES; INSERT INTO ga4_mcp_oauth.browser_state DEFAULT VALUES'
+          cargo test --locked --lib google_native_oauth::pg_refresh::state::tests::independent_native_state_connections_and_atomic_retirement -- --exact --ignored | tee oauth-native-state-pg.log
+          grep -F '1 passed; 0 failed' oauth-native-state-pg.log
+
+      - name: Qualify generated tool catalogue against committed schema
+        run: |
+          set -euo pipefail
+          cargo build --locked --bin ga4-mcp
+          # Offline introspection only. No provider credentials or API calls.
+          unset GOOGLE_ANALYTICS_MCP_OAUTH_CLIENT_SECRET_JSON GOOGLE_ANALYTICS_MCP_OAUTH_REFRESH_TOKEN GOOGLE_APPLICATION_CREDENTIALS
+          export GOOGLE_ANALYTICS_MCP_SCOPE=https://www.googleapis.com/auth/analytics.readonly
+          python3 - <<'PY'
+          import difflib
+          import json
+          import subprocess
+          from pathlib import Path
+
+          expected = json.loads(Path("spec/tool_schema_snapshot.v1.json").read_text(encoding="utf-8"))
+          names = [tool["name"] for tool in expected["tools"]]
+          if len(names) != len(set(names)):
+              raise SystemExit("Duplicate tool names in committed snapshot")
+
+          def canonical(value):
+              return json.dumps(value, sort_keys=True, indent=2, ensure_ascii=False)
+
+          def read_catalogue(profile, flag):
+              result = subprocess.run(
+                  ["target/debug/ga4-mcp", "--upstream-token-source", "request_header",
+                   "--capability-profile", profile, flag],
+                  check=True, stdout=subprocess.PIPE, text=True, timeout=60,
+              )
+              return json.loads(result.stdout)
+
+          failed = False
+          for profile in ("read_only", "scratchpad"):
+              inventory = read_catalogue(profile, "--print-tools")
+              if not isinstance(inventory, list) or sorted(inventory) != sorted(names):
+                  print(f"{profile}: tool inventory differs from committed snapshot")
+                  failed = True
+              actual = read_catalogue(profile, "--print-tool-schema")
+              expected_text, actual_text = canonical(expected), canonical(actual)
+              if actual_text != expected_text:
+                  print(f"{profile}: generated tool schema differs from committed snapshot")
+                  diff = difflib.unified_diff(
+                      expected_text.splitlines(), actual_text.splitlines(),
+                      fromfile="committed", tofile=f"generated/{profile}", lineterm="",
+                  )
+                  for index, line in enumerate(diff):
+                      if index == 160:
+                          print("... further differences omitted")
+                          break
+                      print(line)
+                  failed = True
+              else:
+                  print(f"{profile}: full generated catalogue matches committed snapshot")
+          if failed:
+              raise SystemExit(1)
+          PY

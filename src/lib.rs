@@ -7,7 +7,7 @@
 //! agents can run high-value analytics queries with low startup overhead.
 //!
 //! ## Security Boundaries
-//! * Read-only OAuth scope (`analytics.readonly`) is used for all API calls.
+//! * Ordinary tools default to analytics.readonly; the audit profile explicitly requires analytics.edit.
 //! * Tool validation rejects malformed property identifiers and unsafe argument shapes.
 //! * Upstream error payloads are sanitized into deterministic MCP-facing contracts.
 //!
@@ -17,12 +17,20 @@
 //! * `https://github.com/googleanalytics/google-analytics-mcp`
 
 pub mod auth_ux;
+mod bigquery;
+mod change_history;
 pub mod config;
 pub mod contract;
+mod distributed_quota;
 pub mod error;
 pub mod ga_client;
+pub mod google_native_oauth;
+mod hosted_scratchpad;
 pub mod http_config;
 pub mod http_runtime;
+mod mutations;
+#[cfg(feature = "native-oauth-candidate")]
+pub mod native_candidate;
 pub mod scratchpad;
 pub mod server;
 pub mod sql_safety;

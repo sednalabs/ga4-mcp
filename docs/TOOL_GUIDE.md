@@ -40,6 +40,8 @@ account discovery or access audit reports. See
 [Google's access report documentation](https://developers.google.com/analytics/devguides/config/admin/v1/access-api)
 for role requirements.
 
+Elevated profiles remain separate from ordinary Data-only reporting: `search_change_history_events` uses Admin v1beta (audit); `query_bigquery_export` uses Admin link discovery and bounded BigQuery reads (explicit opt-in); `create_custom_dimension`, `create_key_event` and `create_reporting_data_annotation` require the existing local mutation approval gates. No new scopes or permissions are implied by the optional Admin probe.
+
 ## Core GA Tools
 
 | Tool | Purpose |
@@ -161,7 +163,7 @@ GOOGLE_ANALYTICS_MCP_CAPABILITY_PROFILE=scratchpad
 | `scratchpad_close_session` | Close a scratchpad session. |
 | `scratchpad_list_sessions` | List scratchpad sessions. |
 | `scratchpad_get_runtime_limits` | Inspect current scratchpad runtime limits. |
-| `scratchpad_set_runtime_limits` | Adjust scratchpad runtime limits within policy. |
+| `scratchpad_set_runtime_limits` | Trusted local operator only: adjust scratchpad runtime limits within policy; hosted callers cannot change global limits. |
 | `scratchpad_list_tables` | List tables in a scratchpad session. |
 | `scratchpad_drop_table` | Drop a scratchpad table and reclaim quota. |
 | `scratchpad_ingest_report` | Ingest a GA report into a scratchpad table. |
@@ -201,3 +203,39 @@ permissions, read event records, or start a billable BigQuery job. Resolve the
 project number and verify the expected `analytics_<property_id>` dataset in the
 linked project and location before any event-export query. Export data and
 GA Data API aggregate reports have different semantics.
+
+## Elevated configuration audit
+
+`search_change_history_events` requires capability profile `audit` and explicit
+`analytics.edit` scope, even though the operation is read-only. Google also
+checks the caller's account permissions. Supports account/property, resource,
+action, actor and RFC3339 time filters. Request one to ten pages (default one),
+each at most 200 events (default 50); use the returned continuation token only
+with the same filters. Actor emails and allowlisted configuration snapshots are
+omitted by default. Secret-bearing resources and unrecognised fields are never
+included in snapshots. The API exposes only Google's supported change history,
+not necessarily the complete UI audit log.
+
+The audit runtime deliberately accepts the exact explicit `analytics.edit`
+scope, not a broader mixed-scope configuration. Provider rejection messages
+are replaced with status-specific guidance to avoid reflecting actor filters
+or sensitive upstream values. An unexpectedly oversized provider page fails
+closed rather than silently dropping audit events or breaching the row bound.
+
+## Bounded event-export reports (opt-in BigQuery profile)
+
+Use `query_bigquery_export` in a trusted local stdio process with the `bigquery` capability profile, configured credentials and the exact scopes `https://www.googleapis.com/auth/analytics.readonly https://www.googleapis.com/auth/bigquery.readonly`. The operator sets `GA4_MCP_BIGQUERY_EXPORT_PROJECT`, `GA4_MCP_BIGQUERY_EXPORT_PROJECT_NUMBER`, `GA4_MCP_BIGQUERY_BILLING_PROJECT`, `GA4_MCP_BIGQUERY_LOCATION` and a positive `GA4_MCP_BIGQUERY_MAX_BYTES` (up to 1 TiB). The project ID/number mapping must be verified by the operator. Google IAM must permit reading the linked dataset and creating query jobs in the configured billing project. No arbitrary user-provided project, dataset or SQL is accepted.
+
+The report kinds are daily_events, daily_sessions (observed daily distinct user/session pairs), event_transitions (observed adjacent events within sessions; same-timestamp ordering is approximate), first_user_acquisition (first-user medium, not session or modeled attribution), and item_categories (nested item records and purchase quantities). Daily export tables only; inclusive dates capped at 31 days. Results are aggregate and groups under five records are suppressed, but that is not an anonymity guarantee. Do not export data with identifiers embedded in custom labels. These are observed event-export measurements, not modeled GA Data API metrics or consent/threshold-adjusted estimates.
+
+Dry-run is the default; pass `maximum_bytes_billed` to limit execution. Paid execution requires both operator `GA4_MCP_BIGQUERY_ALLOW_EXECUTION=true` and caller `execute=true`, after the dry run and under the same provider-enforced byte cap. No live query is needed for tests. The request has a best-effort 25-second job timeout, finite polling/page limits, and a returned job reference. The read-only scope cannot invoke jobs.cancel; inspect incomplete jobs externally, and never blindly retry an ambiguous paid submission. After a paid submission is attempted, any execution or result-verification failure returns `BIGQUERY_EXECUTION_UNCONFIRMED` with `retry_safe=false` and an HTTP status when available. The error message carries the same random execution correlation as the paid job's `ga4_mcp_execution` label and pre-submission operator event. This does not establish whether the job ran or was billed, and the correlation is not an idempotency key. Reconcile the billing project before a new execution; pre-execution dry-run failures retain their ordinary read-path error contract. Daily exports may be incomplete or absent. Before returning completed results, the server verifies the exact job's terminal status using jobs.get and requires the job configuration's execution label to match the paid submission. A missing or mismatched label leaves execution unconfirmed. Failed query/result requests are errors rather than successful empty reports. Query-response diagnostics are distinguished from terminal failure, and raw provider error details are not echoed.
+
+## Optional configuration creation
+
+In a dedicated local stdio process with `mutation` capability profile, exact
+`analytics.edit` scope and `config` upstream token source, the following tools
+are exposed: `create_reporting_data_annotation`, `create_custom_dimension`, and
+`create_key_event`. Each validates its arguments and requires an independent
+client-mediated approval of the exact property and payload. See SECURITY_MODEL.md
+for limitations. A successful POST is returned even when readback is unconfirmed;
+never blindly retry an ambiguous create. No live Google mutations are used in tests.

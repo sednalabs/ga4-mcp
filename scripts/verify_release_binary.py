@@ -22,26 +22,32 @@ args = parser.parse_args()
 binary = str(args.binary.resolve(strict=True))
 version = tomllib.loads((ROOT / "Cargo.toml").read_text(encoding="utf-8"))["package"]["version"]
 expected = json.loads((ROOT / "spec/tool_schema_snapshot.v1.json").read_text(encoding="utf-8"))
-env = dict(os.environ, GOOGLE_ANALYTICS_MCP_CAPABILITY_PROFILE="read_only")
+# Offline, request-bound verification: do not inherit configured Google credentials.
+env = {
+    key: value for key, value in os.environ.items()
+    if not key.upper().startswith(("GOOGLE_ANALYTICS_MCP_", "GA4_MCP_", "GA4_LIVE_"))
+    and key.upper() != "GOOGLE_APPLICATION_CREDENTIALS"
+}
+env["GOOGLE_ANALYTICS_MCP_SCOPE"] = "https://www.googleapis.com/auth/analytics.readonly"
+base_args = [binary, "--upstream-token-source", "request_header", "--capability-profile"]
 
 
-def command(flag, selected_env=env):
+def command(flag, profile="read_only"):
     return subprocess.check_output(
-        [binary, flag], text=True, env=selected_env, timeout=60
+        [*base_args, profile, flag], text=True, env=env, timeout=60
     ).strip()
 
 
 require(command("--version") == f"ga4-mcp {version}", "Unexpected binary version")
 for profile in ("read_only", "scratchpad"):
-    profile_env = dict(env, GOOGLE_ANALYTICS_MCP_CAPABILITY_PROFILE=profile)
-    actual_tools = json.loads(command("--print-tools", profile_env))
+    actual_tools = json.loads(command("--print-tools", profile))
     require(sorted(actual_tools) == sorted(tool["name"] for tool in expected["tools"]),
             f"Tool inventory differs from snapshot ({profile})")
-    require(json.loads(command("--print-tool-schema", profile_env)) == expected,
+    require(json.loads(command("--print-tool-schema", profile)) == expected,
             f"Tool schema differs from snapshot ({profile})")
 
 proc = subprocess.Popen(
-    [binary], stdin=subprocess.PIPE, stdout=subprocess.PIPE,
+    [*base_args, "read_only"], stdin=subprocess.PIPE, stdout=subprocess.PIPE,
     stderr=subprocess.DEVNULL, text=True, encoding="utf-8", env=env,
 )
 responses = queue.Queue()
