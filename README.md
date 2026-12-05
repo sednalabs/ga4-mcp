@@ -303,7 +303,9 @@ Set `GOOGLE_ANALYTICS_MCP_CAPABILITY_PROFILE` (or `--capability-profile`) to con
 - `mutation`: trusted local stdio only, config-only credentials, and per-operation client approval. No HTTP exposure. See the security model.
   Requires exact `GOOGLE_ANALYTICS_MCP_SCOPE=https://www.googleapis.com/auth/analytics.edit`.
 
-Scratchpad sessions are not yet isolated by authenticated principal. Use stdio
+Shared HTTP scratchpads remain disabled in release builds. The disposable
+hosted candidate has passed offline verified-principal and upstream-identity
+isolation, but this does not authorize production activation. Use stdio
 for scratchpad workflows, or a dedicated single-user loopback HTTP process with
 `GOOGLE_ANALYTICS_MCP_UPSTREAM_TOKEN_SOURCE=config`, inbound auth disabled,
 and `GA4_MCP_ALLOW_LOCAL_SINGLE_USER_SCRATCHPAD_HTTP=1`. Never share or proxy
@@ -444,11 +446,12 @@ All settings are available as CLI flags and env vars.
 ## Hosted qualification limits
 
 The ordinary external JWKS, introspection and delegation modes remain supported.
-Native browser OAuth with bound Google credentials has offline router/SDK fixtures,
-including contained PostgreSQL custody across independent routers and restart.
-The production HTTP entrypoint does not mount native OAuth. Separate PostgreSQL
-quota fixtures exercise shared admission, but packaged production qualification
-and activation gates remain outstanding. Do not enable shared scratchpads. See the
+Native browser OAuth with bound Google credentials has passed offline router/SDK
+and disposable packaged-candidate fixtures, including PostgreSQL custody,
+independent replicas, restart, rotation, revocation and shared admission.
+The ordinary release HTTP entrypoint does not mount native OAuth; the release
+image also rejects hosted scratchpads. Offline packaged qualification is not
+production activation or final security/release acceptance. See the
 [security model](docs/SECURITY_MODEL.md) for deployment restrictions.
 
 ## Security Posture

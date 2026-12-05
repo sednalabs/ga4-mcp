@@ -336,7 +336,9 @@ Fix:
 
 ## Scratchpad HTTP trust boundary
 
-Scratchpad sessions are not yet isolated by authenticated principal. Use stdio
+Shared HTTP scratchpads remain disabled in release builds. The disposable
+hosted candidate has passed offline verified-principal and upstream-identity
+isolation, but this does not authorize production activation. Use stdio
 for scratchpad workflows, or a dedicated single-user loopback HTTP process with
 `GOOGLE_ANALYTICS_MCP_UPSTREAM_TOKEN_SOURCE=config`, inbound auth disabled,
 and `GA4_MCP_ALLOW_LOCAL_SINGLE_USER_SCRATCHPAD_HTTP=1`. Never share or proxy
@@ -358,5 +360,5 @@ non-read-only profiles at startup. It does not share DuckDB state, transport
 sessions or OAuth authorisation state between replicas. Continue to enforce
 native TLS, allowed hosts/CIDRs and inbound auth for shared deployments;
 loopback must not be exposed through an untrusted reverse proxy. Replicas must
-use consistent configuration and credential boundaries. Two-replica live
-qualification is required before claiming production horizontal scaling.
+use consistent configuration and credential boundaries. Offline independent TLS replica and packaged-container qualification has passed;
+it is not evidence of an activated production deployment.

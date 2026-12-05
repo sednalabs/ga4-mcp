@@ -125,7 +125,7 @@ GOOGLE_ANALYTICS_MCP_CAPABILITY_PROFILE=scratchpad
 | `scratchpad_close_session` | Close a scratchpad session. |
 | `scratchpad_list_sessions` | List scratchpad sessions. |
 | `scratchpad_get_runtime_limits` | Inspect current scratchpad runtime limits. |
-| `scratchpad_set_runtime_limits` | Adjust scratchpad runtime limits within policy. |
+| `scratchpad_set_runtime_limits` | Trusted local operator only: adjust scratchpad runtime limits within policy; hosted callers cannot change global limits. |
 | `scratchpad_list_tables` | List tables in a scratchpad session. |
 | `scratchpad_drop_table` | Drop a scratchpad table and reclaim quota. |
 | `scratchpad_ingest_report` | Ingest a GA report into a scratchpad table. |
