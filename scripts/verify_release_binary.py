@@ -1,5 +1,6 @@
 """Smoke-test the native executable, inventory/schema and stdio handshake."""
 import argparse
+import difflib
 import json
 import os
 from pathlib import Path
@@ -34,7 +35,7 @@ base_args = [binary, "--upstream-token-source", "request_header", "--capability-
 
 def command(flag, profile="read_only"):
     return subprocess.check_output(
-        [*base_args, profile, flag], text=True, env=env, timeout=60
+        [*base_args, profile, flag], encoding="utf-8", env=env, timeout=60
     ).strip()
 
 
@@ -43,8 +44,22 @@ for profile in ("read_only", "scratchpad"):
     actual_tools = json.loads(command("--print-tools", profile))
     require(sorted(actual_tools) == sorted(tool["name"] for tool in expected["tools"]),
             f"Tool inventory differs from snapshot ({profile})")
-    require(json.loads(command("--print-tool-schema", profile)) == expected,
-            f"Tool schema differs from snapshot ({profile})")
+    actual_schema = json.loads(command("--print-tool-schema", profile))
+    if actual_schema != expected:
+        def canonical(schema):
+            return json.dumps(schema, ensure_ascii=True, sort_keys=True, indent=2).splitlines()
+
+        # Only public schema data; retain exact equality and provide bounded diagnostics.
+        diff = difflib.unified_diff(
+            canonical(expected), canonical(actual_schema),
+            fromfile="expected", tofile="actual", lineterm="",
+        )
+        for index, line in enumerate(diff):
+            if index == 120:
+                print("... schema diff truncated ...")
+                break
+            print(line)
+        raise SystemExit(f"Tool schema differs from snapshot ({profile})")
 
 proc = subprocess.Popen(
     [*base_args, "read_only"], stdin=subprocess.PIPE, stdout=subprocess.PIPE,
