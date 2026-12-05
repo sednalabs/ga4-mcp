@@ -38,7 +38,10 @@ jobs:
           fi
 
       - name: Format check
-        run: cargo fmt --check
+        run: cargo fmt --all --check
+
+      - name: Check
+        run: cargo check --locked
 
       - name: Unit and integration tests
         run: cargo test --locked
