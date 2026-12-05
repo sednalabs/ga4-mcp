@@ -50,7 +50,6 @@ pub enum AnalyticsError {
         hint: &'static str,
     },
 
-
     #[error(
         "BigQuery execution not confirmed; inspect the billing project before any new submission; execution correlation: {correlation}"
     )]
