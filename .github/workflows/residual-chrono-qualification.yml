@@ -50,6 +50,78 @@ jobs:
           cargo +1.100.0 update -p oauth2 --precise 5.1.0
           cargo +1.100.0 metadata --locked --all-features --format-version 1 > "$RUNNER_TEMP/ga4-after.json"
           git diff -- Cargo.toml Cargo.lock
+      - name: Test manifest-only removal of unused weak Chrono feature edges
+        shell: bash
+        run: |
+          set -euo pipefail
+          python3 - <<'PY'
+          import hashlib, os, pathlib, re, tarfile, tomllib, urllib.request
+          root = pathlib.Path(os.environ["RUNNER_TEMP"])
+          locked = tomllib.loads(pathlib.Path("Cargo.lock").read_text())["package"]
+          p, = [p for p in locked if p["name"] == "serde_with"]
+          assert p["version"] == "3.25.0" and p["source"].startswith("registry+")
+          archive = root / "serde_with-3.25.0.crate"
+          with urllib.request.urlopen("https://static.crates.io/crates/serde_with/serde_with-3.25.0.crate", timeout=60) as response:
+              archive.write_bytes(response.read())
+          assert hashlib.sha256(archive.read_bytes()).hexdigest() == p["checksum"]
+          with tarfile.open(archive) as tf:
+              tf.extractall(root, filter="data")
+          manifest = root / "serde_with-3.25.0" / "Cargo.toml"
+          old = manifest.read_text()
+          parsed = tomllib.loads(old)
+          assert parsed["features"]["chrono_0_4"] == ["dep:chrono_0_4"]
+          # No Rust source or dependency versions change. Only isolate the
+          # weak feature forwarding implicated in inactive lock resolution.
+          expected = {"chrono_0_4?/alloc", "chrono_0_4?/clock", "chrono_0_4?/std"}
+          assert all(old.count('"'+x+'"') == 1 for x in expected)
+          new = re.sub(r'^\s*"chrono_0_4\?/(?:alloc|clock|std)",\s*        shell: bash
+        run: |
+          set -euo pipefail
+          python3 - <<'PY'
+          import json, os, tomllib
+          from pathlib import Path
+          m = json.loads((Path(os.environ["RUNNER_TEMP"])/"ga4-after.json").read_text())
+          packages = {p["id"]:p for p in m["packages"]}
+          for node in m["resolve"]["nodes"]:
+              if packages[node["id"]]["name"] in ("chrono", "serde_with", "google-cloud-wkt", "google-cloud-rpc"):
+                  print(packages[node["id"]]["name"], node["features"])
+          locked = tomllib.loads(Path("Cargo.lock").read_text())["package"]
+          for name, rev in [("rmcp", "2ba02e79829d90f08fa7b6588f6b94a2eb85d0a7"), ("rmcp-macros", "2ba02e79829d90f08fa7b6588f6b94a2eb85d0a7"), ("oauth2", "e58e7c2d2b889b45e51f844247c3281e7a2f8f86")]:
+              matches = [p for p in locked if p["name"] == name]
+              assert len(matches) == 1 and matches[0]["source"].endswith("#"+rev), matches
+          edges = [(p["name"], p["version"], d) for p in locked for d in p.get("dependencies", []) if d == "chrono" or d.startswith("chrono ")]
+          print("Locked Chrono edges:", edges)
+          PY
+          if grep -q '^name = "chrono"$' Cargo.lock; then
+            cargo +1.100.0 tree --locked --all-features -i chrono -e features || true
+            echo "Chrono remains in the complete lock; cannot remove the exception"
+            exit 1
+          fi
+      - name: Offline GA4 contract and provider fixture qualification
+        run: cargo +1.100.0 test --locked --all-features
+, '', old, flags=re.M)
+          after = tomllib.loads(new)
+          for feature in ("alloc", "std"):
+              assert after["features"][feature] == [x for x in parsed["features"][feature] if x not in expected]
+              parsed["features"][feature] = after["features"][feature]
+          assert parsed == after
+          manifest.write_text(new)
+          cargo = pathlib.Path("Cargo.toml")
+          cargo.write_text(cargo.read_text() + '\nserde_with = { path = "' + str(manifest.parent) + '" }\n')
+          print("Verified source archive checksum:", p["checksum"])
+          PY
+          cargo +1.100.0 update -p serde_with --precise 3.25.0
+          cargo +1.100.0 metadata --locked --all-features --format-version 1 > "$RUNNER_TEMP/ga4-after.json"
+          python3 - <<'PY'
+          import json, os
+          from pathlib import Path
+          m = json.loads((Path(os.environ["RUNNER_TEMP"])/"ga4-after.json").read_text())
+          packages = {p["id"]: p for p in m["packages"]}
+          nodes = [n for n in m["resolve"]["nodes"] if packages[n["id"]]["name"] == "serde_with"]
+          assert len(nodes) == 1 and set(nodes[0]["features"]) == {"alloc","base64","macros","std"}, nodes
+          print("Unchanged active serde_with features:", nodes[0]["features"])
+          PY
+          git diff -- Cargo.lock
       - name: Verify provenance, report active Chrono features and require removal
         shell: bash
         run: |
