@@ -20,14 +20,14 @@ axum-server = { version = "0.8.0", features = ["tls-rustls"] }
 clap = { version = "4.5.60", features = ["derive", "env"] }
 google-cloud-auth = { version = "=1.19.0", default-features = false }
 ipnet = "2.11.0"
-mcp-toolkit-http = { git = "https://github.com/sednalabs/mcp-toolkit-rs", rev = "93b923fe13898919dd01dcdcd2a843259c970fed", package = "mcp-toolkit-http", features = ["session"] }
-mcp-toolkit-core = { git = "https://github.com/sednalabs/mcp-toolkit-rs", rev = "93b923fe13898919dd01dcdcd2a843259c970fed", package = "mcp-toolkit-core" }
-mcp-toolkit-auth = { git = "https://github.com/sednalabs/mcp-toolkit-rs", rev = "93b923fe13898919dd01dcdcd2a843259c970fed", package = "mcp-toolkit-auth" }
-mcp-toolkit-observability = { git = "https://github.com/sednalabs/mcp-toolkit-rs", rev = "93b923fe13898919dd01dcdcd2a843259c970fed", package = "mcp-toolkit-observability", features = ["tracing-bridge"] }
-mcp-toolkit-policy-core = { git = "https://github.com/sednalabs/mcp-toolkit-rs", rev = "93b923fe13898919dd01dcdcd2a843259c970fed", package = "mcp-toolkit-policy-core" }
-mcp-toolkit-policy-runtime = { git = "https://github.com/sednalabs/mcp-toolkit-rs", rev = "93b923fe13898919dd01dcdcd2a843259c970fed", package = "mcp-toolkit-policy-runtime" }
-mcp-toolkit-postgres = { git = "https://github.com/sednalabs/mcp-toolkit-rs", rev = "93b923fe13898919dd01dcdcd2a843259c970fed", package = "mcp-toolkit-postgres" }
-mcp-toolkit-scratchpad = { git = "https://github.com/sednalabs/mcp-toolkit-rs", rev = "93b923fe13898919dd01dcdcd2a843259c970fed", package = "mcp-toolkit-scratchpad", features = ["tokio"] }
+mcp-toolkit-http = { git = "https://github.com/sednalabs/mcp-toolkit-rs", rev = "31ca3e81015f3aa237c72796019d4dff76935dd5", package = "mcp-toolkit-http", features = ["session"] }
+mcp-toolkit-core = { git = "https://github.com/sednalabs/mcp-toolkit-rs", rev = "31ca3e81015f3aa237c72796019d4dff76935dd5", package = "mcp-toolkit-core" }
+mcp-toolkit-auth = { git = "https://github.com/sednalabs/mcp-toolkit-rs", rev = "31ca3e81015f3aa237c72796019d4dff76935dd5", package = "mcp-toolkit-auth" }
+mcp-toolkit-observability = { git = "https://github.com/sednalabs/mcp-toolkit-rs", rev = "31ca3e81015f3aa237c72796019d4dff76935dd5", package = "mcp-toolkit-observability", features = ["tracing-bridge"] }
+mcp-toolkit-policy-core = { git = "https://github.com/sednalabs/mcp-toolkit-rs", rev = "31ca3e81015f3aa237c72796019d4dff76935dd5", package = "mcp-toolkit-policy-core" }
+mcp-toolkit-policy-runtime = { git = "https://github.com/sednalabs/mcp-toolkit-rs", rev = "31ca3e81015f3aa237c72796019d4dff76935dd5", package = "mcp-toolkit-policy-runtime" }
+mcp-toolkit-postgres = { git = "https://github.com/sednalabs/mcp-toolkit-rs", rev = "31ca3e81015f3aa237c72796019d4dff76935dd5", package = "mcp-toolkit-postgres" }
+mcp-toolkit-scratchpad = { git = "https://github.com/sednalabs/mcp-toolkit-rs", rev = "31ca3e81015f3aa237c72796019d4dff76935dd5", package = "mcp-toolkit-scratchpad", features = ["tokio"] }
 reqwest = { version = "0.13.5", default-features = false, features = ["json", "form", "http2", "query", "rustls", "stream"] }
 ring = "=0.17.14"
 rmcp = { version = "=3.9.0", features = ["server", "macros", "schemars", "transport-io", "transport-streamable-http-server", "transport-streamable-http-server-session", "elicitation"] }
@@ -50,7 +50,7 @@ rustix = { version = "=1.1.6", features = ["fs"], optional = true }
 [dev-dependencies]
 rmcp = { version = "=3.9.0", features = ["client", "transport-streamable-http-client-reqwest"] }
 jsonwebtoken = { version = "=11.1.0", features = ["aws_lc_rs"] }
-mcp-toolkit-testing = { git = "https://github.com/sednalabs/mcp-toolkit-rs", rev = "93b923fe13898919dd01dcdcd2a843259c970fed", package = "mcp-toolkit-testing" }
+mcp-toolkit-testing = { git = "https://github.com/sednalabs/mcp-toolkit-rs", rev = "31ca3e81015f3aa237c72796019d4dff76935dd5", package = "mcp-toolkit-testing" }
 
 # Match the toolkit's immutable reviewed RMCP patch; Cargo does not inherit
 # dependency-workspace patch tables into the consumer's root manifest.
