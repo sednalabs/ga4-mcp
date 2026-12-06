@@ -74,32 +74,7 @@ jobs:
           # weak feature forwarding implicated in inactive lock resolution.
           expected = {"chrono_0_4?/alloc", "chrono_0_4?/clock", "chrono_0_4?/std"}
           assert all(old.count('"'+x+'"') == 1 for x in expected)
-          new = re.sub(r'^\s*"chrono_0_4\?/(?:alloc|clock|std)",\s*        shell: bash
-        run: |
-          set -euo pipefail
-          python3 - <<'PY'
-          import json, os, tomllib
-          from pathlib import Path
-          m = json.loads((Path(os.environ["RUNNER_TEMP"])/"ga4-after.json").read_text())
-          packages = {p["id"]:p for p in m["packages"]}
-          for node in m["resolve"]["nodes"]:
-              if packages[node["id"]]["name"] in ("chrono", "serde_with", "google-cloud-wkt", "google-cloud-rpc"):
-                  print(packages[node["id"]]["name"], node["features"])
-          locked = tomllib.loads(Path("Cargo.lock").read_text())["package"]
-          for name, rev in [("rmcp", "2ba02e79829d90f08fa7b6588f6b94a2eb85d0a7"), ("rmcp-macros", "2ba02e79829d90f08fa7b6588f6b94a2eb85d0a7"), ("oauth2", "e58e7c2d2b889b45e51f844247c3281e7a2f8f86")]:
-              matches = [p for p in locked if p["name"] == name]
-              assert len(matches) == 1 and matches[0]["source"].endswith("#"+rev), matches
-          edges = [(p["name"], p["version"], d) for p in locked for d in p.get("dependencies", []) if d == "chrono" or d.startswith("chrono ")]
-          print("Locked Chrono edges:", edges)
-          PY
-          if grep -q '^name = "chrono"$' Cargo.lock; then
-            cargo +1.100.0 tree --locked --all-features -i chrono -e features || true
-            echo "Chrono remains in the complete lock; cannot remove the exception"
-            exit 1
-          fi
-      - name: Offline GA4 contract and provider fixture qualification
-        run: cargo +1.100.0 test --locked --all-features
-, '', old, flags=re.M)
+          new = "\n".join(line for line in old.split("\n") if line.strip().rstrip(",").strip('"') not in expected)
           after = tomllib.loads(new)
           for feature in ("alloc", "std"):
               assert after["features"][feature] == [x for x in parsed["features"][feature] if x not in expected]
