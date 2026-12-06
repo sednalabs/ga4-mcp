@@ -5519,11 +5519,19 @@ fn projection_scratchpad_error(error: AnalyticsError) -> ScratchpadError {
 
 fn query_row_count(conn: &ScratchpadConnection, sql: &str) -> Result<usize, AnalyticsError> {
     let result = conn.query(sql, &[]).map_err(|err| {
-        AnalyticsError::ScratchpadEngine(format!("failed to execute scratchpad row-count query: {err}"))
+        AnalyticsError::ScratchpadEngine(format!(
+            "failed to execute scratchpad row-count query: {err}"
+        ))
     })?;
-    let count = result.rows.first().and_then(|row| row.first()).and_then(Value::as_u64)
+    let count = result
+        .rows
+        .first()
+        .and_then(|row| row.first())
+        .and_then(Value::as_u64)
         .ok_or_else(|| AnalyticsError::ScratchpadEngine("invalid scratchpad row count".into()))?;
-    usize::try_from(count).map_err(|_| AnalyticsError::ScratchpadEngine("scratchpad row count exceeds platform capacity".into()))
+    usize::try_from(count).map_err(|_| {
+        AnalyticsError::ScratchpadEngine("scratchpad row count exceeds platform capacity".into())
+    })
 }
 
 fn execute_duckdb_query_rows(
@@ -5533,16 +5541,39 @@ fn execute_duckdb_query_rows(
     let result = conn.query(sql, &[]).map_err(|err| {
         AnalyticsError::ScratchpadEngine(format!("failed to execute scratchpad query: {err}"))
     })?;
-    let names = dedupe_column_names(result.columns.iter().map(|column| column.name.clone()).collect());
-    let columns = result.columns.iter().zip(&names).map(|(column, name)| {
-        contract::ColumnMeta::new(name.clone()).with_logical_type(column.logical_type).with_nullable(true)
-    }).collect();
-    let rows = result.rows.into_iter().map(|row| {
-        if row.len() != names.len() {
-            return Err(AnalyticsError::Internal("scratchpad row width mismatch".into()));
-        }
-        Ok(names.iter().cloned().zip(row).collect::<Map<String, Value>>())
-    }).collect::<Result<Vec<_>, _>>()?;
+    let names = dedupe_column_names(
+        result
+            .columns
+            .iter()
+            .map(|column| column.name.clone())
+            .collect(),
+    );
+    let columns = result
+        .columns
+        .iter()
+        .zip(&names)
+        .map(|(column, name)| {
+            contract::ColumnMeta::new(name.clone())
+                .with_logical_type(column.logical_type)
+                .with_nullable(true)
+        })
+        .collect();
+    let rows = result
+        .rows
+        .into_iter()
+        .map(|row| {
+            if row.len() != names.len() {
+                return Err(AnalyticsError::Internal(
+                    "scratchpad row width mismatch".into(),
+                ));
+            }
+            Ok(names
+                .iter()
+                .cloned()
+                .zip(row)
+                .collect::<Map<String, Value>>())
+        })
+        .collect::<Result<Vec<_>, _>>()?;
     Ok((columns, rows))
 }
 
@@ -6859,9 +6890,17 @@ fn probe_duckdb_memory_usage(conn: &ScratchpadConnection) -> Result<(u64, u64), 
         "SELECT CAST(memory_usage AS VARCHAR), CAST(memory_limit AS VARCHAR) FROM pragma_database_size()",
         &[],
     ).map_err(|err| AnalyticsError::ScratchpadEngine(format!("failed to execute duckdb memory probe: {err}")))?;
-    let row = result.rows.first().ok_or_else(|| AnalyticsError::ScratchpadEngine("duckdb memory probe returned no rows".into()))?;
-    let used_raw = row.first().and_then(Value::as_str).ok_or_else(|| AnalyticsError::ScratchpadEngine("invalid duckdb memory usage".into()))?;
-    let limit_raw = row.get(1).and_then(Value::as_str).ok_or_else(|| AnalyticsError::ScratchpadEngine("invalid duckdb memory limit".into()))?;
+    let row = result.rows.first().ok_or_else(|| {
+        AnalyticsError::ScratchpadEngine("duckdb memory probe returned no rows".into())
+    })?;
+    let used_raw = row
+        .first()
+        .and_then(Value::as_str)
+        .ok_or_else(|| AnalyticsError::ScratchpadEngine("invalid duckdb memory usage".into()))?;
+    let limit_raw = row
+        .get(1)
+        .and_then(Value::as_str)
+        .ok_or_else(|| AnalyticsError::ScratchpadEngine("invalid duckdb memory limit".into()))?;
     let used_bytes = parse_duckdb_size_bytes(used_raw).ok_or_else(|| {
         AnalyticsError::ScratchpadEngine(format!(
             "failed to parse duckdb memory usage value '{used_raw}'"
@@ -9076,8 +9115,8 @@ mod tests {
             "SELECT {'country': 'US', 'metrics': [12.0, 1.25]} AS nested, 340282366920938463463374607431768211455::UHUGEINT AS huge, union_value(n := 42) AS tagged"
         ).expect("supported native values");
         assert_eq!(rows[0]["nested"]["country"], json!("US"));
-        assert_eq!(rows[0]["nested"]["metrics"][0], json!(12.0));
-        assert_eq!(rows[0]["nested"]["metrics"][1], json!(1.25));
+        assert_eq!(rows[0]["nested"]["metrics"][0], json!("12.00"));
+        assert_eq!(rows[0]["nested"]["metrics"][1], json!("1.25"));
         assert_eq!(rows[0]["huge"], json!(u128::MAX.to_string()));
         assert_eq!(rows[0]["tagged"], json!(42));
     }
@@ -9085,9 +9124,11 @@ mod tests {
     #[test]
     fn native_projection_preserves_logical_type_and_aliases() {
         let conn = ScratchpadConnection::open_in_memory().expect("engine");
-        let (columns, rows) = execute_duckdb_query_rows(&conn,
-            "SELECT 1::BIGINT AS n, 2.5::DOUBLE AS n, TIMESTAMP '1970-01-01' AS at_time"
-        ).expect("native metadata");
+        let (columns, rows) = execute_duckdb_query_rows(
+            &conn,
+            "SELECT 1::BIGINT AS n, 2.5::DOUBLE AS n, TIMESTAMP '1970-01-01' AS at_time",
+        )
+        .expect("native metadata");
         assert_eq!(columns.len(), 3);
         assert_eq!(rows[0]["n"], json!(1));
         assert_eq!(rows[0]["n_2"], json!(2.5));

@@ -68,7 +68,11 @@ fn query_count(
         let result = conn.query(sql, &[]).map_err(|err| {
             ScratchpadError::ScratchpadEngine(format!("failed to execute count query: {err}"))
         })?;
-        result.rows.first().and_then(|row| row.first()).and_then(Value::as_i64)
+        result
+            .rows
+            .first()
+            .and_then(|row| row.first())
+            .and_then(Value::as_i64)
             .ok_or_else(|| ScratchpadError::ScratchpadEngine("invalid count result".into()))
     })
 }
