@@ -1,0 +1,78 @@
+name: GA4 residual Chrono qualification (diagnostic only)
+
+on:
+  push:
+    branches: [w19594-residual-chrono-qualification]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  qualification:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          persist-credentials: false
+      - name: Inspect exact current candidate graph
+        shell: bash
+        run: |
+          set -euo pipefail
+          rustup toolchain install 1.100.0 --profile minimal
+          cargo +1.100.0 tree --locked --all-features -i chrono -e features
+          cargo +1.100.0 metadata --locked --all-features --format-version 1 > "$RUNNER_TEMP/ga4-before.json"
+          python3 - <<'PY'
+          import json, os
+          from pathlib import Path
+          m = json.loads((Path(os.environ["RUNNER_TEMP"])/"ga4-before.json").read_text())
+          packages = {p["id"]:p for p in m["packages"]}
+          for node in m["resolve"]["nodes"]:
+              if packages[node["id"]]["name"] in ("chrono", "serde_with", "google-cloud-wkt", "google-cloud-rpc"):
+                  print(packages[node["id"]]["name"], node["features"])
+          PY
+      - name: Resolve combined upstream candidates in disposable checkout
+        shell: bash
+        run: |
+          set -euo pipefail
+          python3 - <<'PY'
+          from pathlib import Path
+          p = Path("Cargo.toml")
+          text = p.read_text()
+          old = "31e83f4f752001d2afc386254a4d17b5eab5f419"
+          assert text.count(old) == 2
+          text = text.replace(old, "2ba02e79829d90f08fa7b6588f6b94a2eb85d0a7")
+          text += '\noauth2 = { git = "https://github.com/avsaase/oauth2-rs", rev = "e58e7c2d2b889b45e51f844247c3281e7a2f8f86" }\n'
+          p.write_text(text)
+          PY
+          cargo +1.100.0 update -p rmcp -p rmcp-macros
+          cargo +1.100.0 update -p oauth2 --precise 5.1.0
+          cargo +1.100.0 metadata --locked --all-features --format-version 1 > "$RUNNER_TEMP/ga4-after.json"
+          git diff -- Cargo.toml Cargo.lock
+      - name: Verify provenance, report active Chrono features and require removal
+        shell: bash
+        run: |
+          set -euo pipefail
+          python3 - <<'PY'
+          import json, os, tomllib
+          from pathlib import Path
+          m = json.loads((Path(os.environ["RUNNER_TEMP"])/"ga4-after.json").read_text())
+          packages = {p["id"]:p for p in m["packages"]}
+          for node in m["resolve"]["nodes"]:
+              if packages[node["id"]]["name"] in ("chrono", "serde_with", "google-cloud-wkt", "google-cloud-rpc"):
+                  print(packages[node["id"]]["name"], node["features"])
+          locked = tomllib.loads(Path("Cargo.lock").read_text())["package"]
+          for name, rev in [("rmcp", "2ba02e79829d90f08fa7b6588f6b94a2eb85d0a7"), ("rmcp-macros", "2ba02e79829d90f08fa7b6588f6b94a2eb85d0a7"), ("oauth2", "e58e7c2d2b889b45e51f844247c3281e7a2f8f86")]:
+              matches = [p for p in locked if p["name"] == name]
+              assert len(matches) == 1 and matches[0]["source"].endswith("#"+rev), matches
+          edges = [(p["name"], p["version"], d) for p in locked for d in p.get("dependencies", []) if d == "chrono" or d.startswith("chrono ")]
+          print("Locked Chrono edges:", edges)
+          PY
+          if grep -q '^name = "chrono"$' Cargo.lock; then
+            cargo +1.100.0 tree --locked --all-features -i chrono -e features || true
+            echo "Chrono remains in the complete lock; cannot remove the exception"
+            exit 1
+          fi
+      - name: Offline GA4 contract and provider fixture qualification
+        run: cargo +1.100.0 test --locked --all-features
