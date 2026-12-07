@@ -36,40 +36,55 @@ jobs:
           # A patch at a new version does not displace the compatible locked registry version automatically.
           cargo +1.100.0 update -p oauth2 --precise 5.1.0
           cargo +1.100.0 metadata --format-version 1 > "$RUNNER_TEMP/combined-metadata.json"
-          git diff -- Cargo.toml Cargo.lock
-          cargo +1.100.0 tree --locked --all-features --target all -i chrono -e features
-          cp Cargo.lock "$RUNNER_TEMP/combined-seed-resolved.lock"
-          # Compare exact locked transitive features with a same-version re-resolution
-          # and a disposable fresh resolution. Do not adopt broad lock churn.
-          cargo +1.100.0 update -p serde_with --precise 3.25.0
-          cp Cargo.lock "$RUNNER_TEMP/combined-targeted.lock"
-          rm Cargo.lock
-          cargo +1.100.0 generate-lockfile
-          cp Cargo.lock "$RUNNER_TEMP/combined-fresh.lock"
+          # Only a diagnostic: derive a minimal source-identical registry copy
+          # without the unused optional Chrono adapter. Never publish this path patch.
           python3 - <<'PY'
-          import os, tomllib
+          import json, os, re, shutil, tomllib
           from pathlib import Path
-          root = Path(os.environ["RUNNER_TEMP"])
-          for name in ("combined-seed-resolved.lock", "combined-targeted.lock", "combined-fresh.lock"):
-              ps = tomllib.loads((root/name).read_text())["package"]
-              print(name, "package count", len(ps))
-              print("chrono packages", [(p["name"], p["version"]) for p in ps if p["name"] == "chrono"])
-              print("chrono immediate parents", [(p["name"], p["version"]) for p in ps if any(d == "chrono" or d.startswith("chrono ") for d in p.get("dependencies", []))])
-              print("serde_with", [(p["version"], p.get("dependencies",[])) for p in ps if p["name"] == "serde_with"])
-          PY
-          cp "$RUNNER_TEMP/combined-targeted.lock" Cargo.lock
-          python3 - <<'PY'
-          import json
-          from pathlib import Path
-          import os
           m = json.loads((Path(os.environ["RUNNER_TEMP"]) / "combined-metadata.json").read_text())
-          for p in m["packages"]:
-              for d in p["dependencies"]:
-                  if d["name"] in ("chrono", "serde_with") and p["name"] in ("serde_with","google-cloud-rpc","google-cloud-wkt","oauth2","rmcp","schemars"):
-                      print(p["name"], p["version"], d["name"], d["req"], d["features"], d["uses_default_features"], d["optional"], d["target"])
-          for p in m["packages"]:
-              if p["name"] == "serde_with":
-                  print("serde_with feature map", p["features"])
+          pkg, = [p for p in m["packages"] if p["name"] == "serde_with" and p["version"] == "3.25.0"]
+          node, = [n for n in m["resolve"]["nodes"] if n["id"] == pkg["id"]]
+          print("active serde_with features", node["features"])
+          assert not any("chrono" in x for x in node["features"])
+          src = Path(pkg["manifest_path"]).parent
+          dest = Path(os.environ["RUNNER_TEMP"]) / "serde_with-no-chrono"
+          shutil.copytree(src, dest)
+          mf = dest / "Cargo.toml"
+          old = mf.read_text()
+          # Cargo's normalized manifest: drop only the optional dependency
+          # section, adapter features, and weak feature forwarding lines.
+          doc = tomllib.loads(old)
+          deps = doc["dependencies"]
+          assert deps["chrono_0_4"]["package"] == "chrono" and deps["chrono_0_4"]["optional"] is True
+          new, n = re.subn(r'(?ms)^\[dependencies\.chrono_0_4\]\n.*?(?=^\[|\Z)', '', old)
+          assert n == 1
+          new, n = re.subn(r'(?m)^chrono(?:_0_4)? = \[[^\n]*\]\n', '', new)
+          assert n == 2, n
+          new = re.sub(r'(?m)^\s*"chrono_0_4\?/[^"]+",\n', '', new)
+          changed = tomllib.loads(new)
+          assert "chrono_0_4" not in changed["dependencies"]
+          assert all("chrono" not in k and all("chrono" not in v for v in vals) for k, vals in changed["features"].items())
+          assert {k:v for k,v in doc["dependencies"].items() if k != "chrono_0_4"} == changed["dependencies"]
+          for k, v in doc["features"].items():
+              if k not in ("chrono","chrono_0_4"):
+                  assert changed["features"][k] == [x for x in v if not x.startswith("chrono_0_4?/")], k
+          mf.write_text(new)
+          # Guard against any actual consumer requesting the removed feature:
+          # Cargo must reject it during resolution rather than silently stub it.
+          p = Path("Cargo.toml")
+          p.write_text(p.read_text() + '\nserde_with = { path = "' + str(dest) + '" }\n')
+          PY
+          cargo +1.100.0 update -p serde_with --precise 3.25.0
+          cargo +1.100.0 metadata --locked --all-features --format-version 1 > "$RUNNER_TEMP/patched-metadata.json"
+          python3 - <<'PY'
+          import json, os, tomllib
+          from pathlib import Path
+          packages = tomllib.loads(Path("Cargo.lock").read_text())["package"]
+          print("residual chrono parents", [(p["name"], p["version"]) for p in packages if any(d == "chrono" or d.startswith("chrono ") for d in p.get("dependencies", []))])
+          m = json.loads((Path(os.environ["RUNNER_TEMP"]) / "patched-metadata.json").read_text())
+          assert not any(p["name"] == "chrono" for p in packages)
+          assert not any(p["name"] == "chrono" for p in m["packages"])
+          print("Chrono absent from the full lock and all-feature metadata")
           PY
           python3 - <<'PY'
           from pathlib import Path
