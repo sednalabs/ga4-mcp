@@ -38,6 +38,26 @@ jobs:
           cargo +1.100.0 metadata --format-version 1 > "$RUNNER_TEMP/combined-metadata.json"
           git diff -- Cargo.toml Cargo.lock
           cargo +1.100.0 tree --locked --all-features --target all -i chrono -e features
+          cp Cargo.lock "$RUNNER_TEMP/combined-seed-resolved.lock"
+          # Compare exact locked transitive features with a same-version re-resolution
+          # and a disposable fresh resolution. Do not adopt broad lock churn.
+          cargo +1.100.0 update -p serde_with --precise 3.25.0
+          cp Cargo.lock "$RUNNER_TEMP/combined-targeted.lock"
+          rm Cargo.lock
+          cargo +1.100.0 generate-lockfile
+          cp Cargo.lock "$RUNNER_TEMP/combined-fresh.lock"
+          python3 - <<'PY'
+          import os, tomllib
+          from pathlib import Path
+          root = Path(os.environ["RUNNER_TEMP"])
+          for name in ("combined-seed-resolved.lock", "combined-targeted.lock", "combined-fresh.lock"):
+              ps = tomllib.loads((root/name).read_text())["package"]
+              print(name, "package count", len(ps))
+              print("chrono packages", [(p["name"], p["version"]) for p in ps if p["name"] == "chrono"])
+              print("chrono immediate parents", [(p["name"], p["version"]) for p in ps if any(d == "chrono" or d.startswith("chrono ") for d in p.get("dependencies", []))])
+              print("serde_with", [(p["version"], p.get("dependencies",[])) for p in ps if p["name"] == "serde_with"])
+          PY
+          cp "$RUNNER_TEMP/combined-targeted.lock" Cargo.lock
           python3 - <<'PY'
           import json
           from pathlib import Path
