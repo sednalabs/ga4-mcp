@@ -1,54 +1,64 @@
-name: Native scratchpad consumer qualification
-
+name: Combined dependency consumer diagnostic
 on:
-  pull_request:
-    paths:
-      - Cargo.toml
-      - Cargo.lock
-      - src/tools.rs
-      - tests/scratchpad_integration_load.rs
-      - .github/workflows/native-scratchpad-candidate.yml
-
+  push:
+    branches:
+      - diagnostic/w19594-combined-consumer
 permissions:
   contents: read
-
 jobs:
   qualify:
     runs-on: ubuntu-24.04
-    timeout-minutes: 45
+    timeout-minutes: 55
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
         with:
           persist-credentials: false
-      - name: Resolve candidate lock from the current committed seed
+      - name: Resolve isolated exact combined candidate
         shell: bash
         run: |
           set -euo pipefail
           rustup toolchain install 1.100.0 --profile minimal --component rustfmt
-          cargo +1.100.0 metadata --format-version 1 > "$RUNNER_TEMP/native-scratchpad-metadata.json"
-          git diff -- Cargo.lock
           python3 - <<'PY'
-          import subprocess
-          import tomllib
           from pathlib import Path
+          import tomllib
+          p = Path("Cargo.toml")
+          s = p.read_text()
+          old = "31ca3e81015f3aa237c72796019d4dff76935dd5"
+          new = "b5603a0a9c2a8d8d63c561805f148e5a4701a9b9"
+          assert s.count(old) == 9
+          assert s.count("31e83f4f752001d2afc386254a4d17b5eab5f419") == 2
+          s = s.replace(old, new).replace("31e83f4f752001d2afc386254a4d17b5eab5f419", "2ba02e79829d90f08fa7b6588f6b94a2eb85d0a7")
+          assert "oauth2 =" not in s
+          s += '\n# Diagnostic only: candidate source is not admitted for production.\noauth2 = { git = "https://github.com/avsaase/oauth2-rs", rev = "e58e7c2d2b889b45e51f844247c3281e7a2f8f86" }\n'
+          tomllib.loads(s)
+          p.write_text(s)
+          PY
+          cargo +1.100.0 metadata --format-version 1 > "$RUNNER_TEMP/combined-metadata.json"
+          git diff -- Cargo.toml Cargo.lock
+          python3 - <<'PY'
+          from pathlib import Path
+          import tomllib
+          import subprocess
           lock = tomllib.loads(Path("Cargo.lock").read_text())
           original = tomllib.loads(subprocess.check_output(["git", "show", "HEAD:Cargo.lock"], text=True))
-          names = {p["name"] for p in lock["package"]}
-          assert not {n for n in names if n == "duckdb" or n == "arrow" or n.startswith("arrow-")}
+          packages = lock["package"]
+          bad = [p["name"] for p in packages if p["name"] in ("chrono","duckdb","arrow") or p["name"].startswith("arrow-")]
+          assert not bad, bad
           def engine(data):
               return [(p["version"], p["checksum"]) for p in data["package"] if p["name"] == "libduckdb-sys"]
           assert len(engine(lock)) == 1 and engine(lock) == engine(original)
-          print("GA4 candidate has no high-level DuckDB or Rust Arrow; engine unchanged")
+          for p in packages:
+              if p["name"].startswith("mcp-toolkit-") or p["name"] == "dpop-verifier":
+                  assert p.get("source", "").endswith("#b5603a0a9c2a8d8d63c561805f148e5a4701a9b9"), p["name"]
+          print("Combined candidate resolves one pinned toolkit source, unchanged engine, no Chrono or Arrow")
           PY
-      - name: Compile and run offline scratchpad regression tests
+      - name: Run offline consumer regressions
         run: |
-          cargo +1.100.0 test --locked --lib native_projection -- --nocapture
-          cargo +1.100.0 test --locked --test scratchpad_integration_load -- --nocapture
-      - name: Check source formatting and report exact lock delta
-        if: always()
-        run: |
-          git diff -- Cargo.lock
           cargo +1.100.0 fmt --all --check
-      - name: Require committed lockfile
+          cargo +1.100.0 test --locked --all-features --lib
+          cargo +1.100.0 test --locked --test scratchpad_integration_load
+      - name: Report exact candidate lock
         if: always()
-        run: git diff --exit-code -- Cargo.lock
+        run: |
+          git diff -- Cargo.toml Cargo.lock
+          git hash-object Cargo.lock
