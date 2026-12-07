@@ -37,6 +37,20 @@ jobs:
           cargo +1.100.0 update -p oauth2 --precise 5.1.0
           cargo +1.100.0 metadata --format-version 1 > "$RUNNER_TEMP/combined-metadata.json"
           git diff -- Cargo.toml Cargo.lock
+          cargo +1.100.0 tree --locked --all-features --target all -i chrono -e features
+          python3 - <<'PY'
+          import json
+          from pathlib import Path
+          import os
+          m = json.loads((Path(os.environ["RUNNER_TEMP"]) / "combined-metadata.json").read_text())
+          for p in m["packages"]:
+              for d in p["dependencies"]:
+                  if d["name"] in ("chrono", "serde_with") and p["name"] in ("serde_with","google-cloud-rpc","google-cloud-wkt","oauth2","rmcp","schemars"):
+                      print(p["name"], p["version"], d["name"], d["req"], d["features"], d["uses_default_features"], d["optional"], d["target"])
+          for p in m["packages"]:
+              if p["name"] == "serde_with":
+                  print("serde_with feature map", p["features"])
+          PY
           python3 - <<'PY'
           from pathlib import Path
           import tomllib
