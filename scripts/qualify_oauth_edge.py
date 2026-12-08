@@ -137,7 +137,7 @@ http {{
         # does not depend on which three concurrent requests won the race.
         each = [request(path, peer=f"127.0.0.{i + 3}")
                 for i, path in enumerate(OAUTH_PATHS)]
-        assert all(admitted(r) for r in each), each
+        assert all(admitted(r) and r[0] != 404 for r in each), each
         assert each[-2][0] == each[-1][0] == 200, each
         more = [request("/oauth/token", peer=f"127.0.0.{i}")
                 for i in range(20, 25)]

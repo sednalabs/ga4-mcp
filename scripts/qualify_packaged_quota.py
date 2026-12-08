@@ -508,7 +508,7 @@ def main(root, hosted=False, native=False):
             # can reach the candidate via the existing CIDR guard.
             for cid in (a, b):
                 info = json.loads(run("docker", "inspect", cid))[0]
-                assert not any(info["NetworkSettings"]["Ports"].values())
+                assert not any((info["NetworkSettings"].get("Ports") or {}).values())
             qualify_edge(root, cert, key, ca, (ip_a, ip_b))
             assert psql("SELECT count(*) FROM pg_stat_ssl s JOIN pg_stat_activity a "
                         "USING (pid) WHERE s.ssl AND a.usename='fixture_runtime';") == "4"
