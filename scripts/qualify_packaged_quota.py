@@ -10,6 +10,7 @@ import hashlib
 import sys
 from urllib.parse import parse_qs, urlencode, urlsplit
 from concurrent.futures import ThreadPoolExecutor
+from qualify_oauth_edge import qualify_edge
 import glob
 import http.client
 import http.server
@@ -503,6 +504,12 @@ def main(root, hosted=False, native=False):
             a, ip_a = start(image=candidate)
             b, ip_b = start(image=candidate)
             assert ip_a != ip_b
+            # No host ports are published; only the trusted bridge gateway
+            # can reach the candidate via the existing CIDR guard.
+            for cid in (a, b):
+                info = json.loads(run("docker", "inspect", cid))[0]
+                assert not any(info["NetworkSettings"]["Ports"].values())
+            qualify_edge(root, cert, key, ca, (ip_a, ip_b))
             assert psql("SELECT count(*) FROM pg_stat_ssl s JOIN pg_stat_activity a "
                         "USING (pid) WHERE s.ssl AND a.usename='fixture_runtime';") == "4"
             verifier = "dBjftJeZ4CVP-mB92K27uhbUJU1p1r_wW1gFWFOEjXk"

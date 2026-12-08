@@ -85,3 +85,32 @@ native TLS, allowed hosts/CIDRs and inbound auth for shared deployments;
 loopback must not be exposed through an untrusted reverse proxy. Replicas must
 use consistent configuration and credential boundaries. Two-replica live
 qualification is required before claiming production horizontal scaling.
+
+
+## Native OAuth public endpoint admission (qualification only)
+
+The native candidate remains excluded from ordinary release images. Managed,
+operator-preregistered clients are intentional; dynamic client registration
+is not provided. Native OAuth endpoints must be reached only through a trusted
+TLS edge with bounded anonymous admission before any authorization, callback,
+consent, token, revocation or discovery processing. The authenticated MCP
+quota is not an anonymous OAuth budget. Do not use caller-supplied forwarded
+addresses as rate-limit identities; use the verified transport peer or a
+separately authenticated trusted proxy boundary. Suppress credential-bearing
+request URLs in edge logs.
+
+The packaged candidate fixture exercises an isolated two-worker Nginx gateway
+with a bounded peer zone and a separate shared global zone, verified backend
+TLS, two candidate replicas, rejected forwarded-address spoofing, HTTP 429
+with Retry-After and proof that rejected requests have no upstream receipt.
+The fixture values are deliberately small and are not production settings.
+The test requires no live provider. The origin is on an internal bridge with
+no published container ports and a gateway-only CIDR. MCP and health remain
+separate from the anonymous budget.
+
+This is one gateway trust boundary, not a proof of a distributed rate limit
+across independent gateways. A production deployment must enforce equivalent
+admission on every ingress path, prevent direct-origin access, size limits for
+legitimate clients and establish shared accounting or a justified aggregate
+bound if deploying multiple gateways. A fixture pass does not authorize
+activation, publishing the test image or deployment.
