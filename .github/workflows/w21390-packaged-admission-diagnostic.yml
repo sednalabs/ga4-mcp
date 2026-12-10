@@ -7,7 +7,7 @@ permissions:
 jobs:
   qualify:
     runs-on: ubuntu-24.04
-    timeout-minutes: 90
+    timeout-minutes: 120
     steps:
       - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
         with:
@@ -28,7 +28,24 @@ jobs:
           assert t and all(x.get("source", "").endswith("#51116fdd6ff9876cef356736c73e01c00e1d9df7") for x in t)
           print("Candidate toolkit source verified; residual Chrono:", [x["version"] for x in p if x["name"] == "chrono"])
           PY
-      - name: Build disposable native OAuth fixture image with resolved locked graph
+      - name: Execute exact toolkit admission regression tests
+        run: |
+          set -euo pipefail
+          toolkit=$(python3 - <<'PY'
+          import json, os
+          from pathlib import Path
+          packages = json.loads((Path(os.environ["RUNNER_TEMP"]) / "metadata.json").read_text())["packages"]
+          matches = [p for p in packages if p["name"] == "mcp-toolkit-auth" and
+                     p.get("source", "").endswith("#51116fdd6ff9876cef356736c73e01c00e1d9df7")]
+          assert len(matches) == 1
+          print(Path(matches[0]["manifest_path"]).parents[2])
+          PY
+          )
+          test "$(git -C "$toolkit" rev-parse HEAD)" = 51116fdd6ff9876cef356736c73e01c00e1d9df7
+          cd "$toolkit"
+          cargo +1.100.0 test --locked -p mcp-toolkit-auth --lib client_admission 2>&1 | tee "$RUNNER_TEMP/admission-tests.log"
+          grep -F 'test result: ok. 2 passed; 0 failed;' "$RUNNER_TEMP/admission-tests.log"
+      - name: Build release denial image and disposable native candidate with shared build stage
         run: |
           set -eu
           sudo apt-get update
@@ -37,10 +54,18 @@ jobs:
           from pathlib import Path
           p = Path("Dockerfile")
           s = p.read_text()
-          b = "cargo build --locked --release --bins"
-          assert s.count(b) == 1
-          p.write_text(s.replace(b, b + " --features native-oauth-candidate"))
+          assert s.count("cargo build --locked --release --bins") == 1
+          assert "FROM debian:bookworm-slim AS runtime" in s
+          p.write_text(s + """
+          FROM build AS native_candidate_build
+          RUN cargo build --locked --release --bins --features native-oauth-candidate
+          FROM runtime AS native_candidate_runtime
+          COPY --from=native_candidate_build /build/target/release/ga4-mcp /usr/local/bin/ga4-mcp
+          COPY --from=native_candidate_build /build/target/release/ga4-mcp-http /usr/local/bin/ga4-mcp-http
+          """)
           PY
-          docker build --progress=plain -t ga4-mcp:native-qualification .
+          docker build --progress=plain --target runtime -t ga4-mcp:container-ci .
+          docker build --progress=plain --target native_candidate_runtime -t ga4-mcp:native-qualification .
+          docker image inspect ga4-mcp:container-ci ga4-mcp:native-qualification >/dev/null
       - name: Execute offline packaged multi-client saturation and recovery
         run: sudo -n python3 scripts/qualify_packaged_quota.py --native
