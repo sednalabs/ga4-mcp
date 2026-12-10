@@ -1,0 +1,46 @@
+name: w21390 packaged admission diagnostic
+on:
+  push:
+    branches: [w21390-packaged-admission-fixture]
+permissions:
+  contents: read
+jobs:
+  qualify:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 90
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
+        with:
+          persist-credentials: false
+      - name: Resolve exact candidate lock and check fixture syntax
+        run: |
+          set -euo pipefail
+          rustup toolchain install 1.100.0 --profile minimal
+          cargo +1.100.0 metadata --format-version 1 > "$RUNNER_TEMP/metadata.json"
+          git diff -- Cargo.lock
+          python3 -m py_compile scripts/qualify_packaged_quota.py scripts/qualify_oauth_edge.py
+          python3 - <<'PY'
+          import tomllib
+          from pathlib import Path
+          p = tomllib.loads(Path("Cargo.lock").read_text())["package"]
+          assert not any(x["name"] == "duckdb" or x["name"] == "arrow" or x["name"].startswith("arrow-") for x in p)
+          t = [x for x in p if x["name"].startswith("mcp-toolkit-")]
+          assert t and all(x.get("source", "").endswith("#51116fdd6ff9876cef356736c73e01c00e1d9df7") for x in t)
+          print("Candidate toolkit source verified; residual Chrono:", [x["version"] for x in p if x["name"] == "chrono"])
+          PY
+      - name: Build disposable native OAuth fixture image with resolved locked graph
+        run: |
+          set -eu
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends nginx-light
+          python3 - <<'PY'
+          from pathlib import Path
+          p = Path("Dockerfile")
+          s = p.read_text()
+          b = "cargo build --locked --release --bins"
+          assert s.count(b) == 1
+          p.write_text(s.replace(b, b + " --features native-oauth-candidate"))
+          PY
+          docker build --progress=plain -t ga4-mcp:native-qualification .
+      - name: Execute offline packaged multi-client saturation and recovery
+        run: sudo -n python3 scripts/qualify_packaged_quota.py --native
