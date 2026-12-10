@@ -47,6 +47,89 @@ jobs:
           cd "$toolkit"
           cargo +1.100.0 test --locked -p mcp-toolkit-auth --lib client_admission 2>&1 | tee "$RUNNER_TEMP/admission-tests.log"
           grep -F 'test result: ok. 2 passed; 0 failed;' "$RUNNER_TEMP/admission-tests.log"
+      - name: Derive checksum-verified review-only Chrono-free serde_with candidate
+        run: |
+          set -euo pipefail
+          python3 - <<'PY'
+          import difflib, hashlib, json, os, re, shutil, tomllib
+          from pathlib import Path
+          root = Path(os.environ["RUNNER_TEMP"])
+          m = json.loads((root / "metadata.json").read_text())
+          pkg, = [p for p in m["packages"] if p["name"] == "serde_with" and p["version"] == "3.25.0"]
+          node, = [n for n in m["resolve"]["nodes"] if n["id"] == pkg["id"]]
+          print("Active serde_with features:", node["features"])
+          assert not any("chrono" in x for x in node["features"])
+          src = Path(pkg["manifest_path"]).parent
+          archive = src.parents[2] / "cache" / src.parent.name / "serde_with-3.25.0.crate"
+          digest = hashlib.sha256(archive.read_bytes()).hexdigest()
+          assert digest == "56cb1ca7c93ae63d6439b5250f6b6b040f7e121f32e5dd2f5d523dd4149b3204", digest
+          print("Verified registry archive SHA-256:", digest)
+          # Use the Cargo-verified public registry source only, never credentials
+          # or a live checkout. Relative path is disposable and never lands.
+          dest = Path("qualification-source/serde_with")
+          shutil.copytree(src, dest, ignore=shutil.ignore_patterns(".cargo-ok"))
+          mf = dest / "Cargo.toml"
+          old = mf.read_text()
+          doc = tomllib.loads(old)
+          assert doc["dependencies"]["chrono_0_4"]["package"] == "chrono"
+          assert doc["dependencies"]["chrono_0_4"]["optional"] is True
+          new, n = re.subn(r'(?ms)^\[dependencies\.chrono_0_4\]\n.*?(?=^\[|\Z)', '', old)
+          assert n == 1
+          new, n = re.subn(r'(?m)^chrono(?:_0_4)? = \[[^\n]*\]\n', '', new)
+          assert n == 2
+          new = re.sub(r'(?m)^\s*"chrono_0_4\?/[^"]+",\n', '', new)
+          expected = tomllib.loads(old)
+          del expected["dependencies"]["chrono_0_4"]
+          for feature in ("chrono", "chrono_0_4"):
+              del expected["features"][feature]
+          for k, vals in expected["features"].items():
+              expected["features"][k] = [v for v in vals if not v.startswith("chrono_0_4?/")]
+          assert tomllib.loads(new) == expected
+          mf.write_text(new)
+          print("".join(difflib.unified_diff(old.splitlines(True), new.splitlines(True),
+                    fromfile="registry/Cargo.toml", tofile="diagnostic/Cargo.toml")))
+          print("Candidate normalized manifest SHA-256:", hashlib.sha256(mf.read_bytes()).hexdigest())
+          manifest = Path("Cargo.toml")
+          manifest.write_text(manifest.read_text() + '\nserde_with = { path = "qualification-source/serde_with" }\n')
+          shutil.copyfile("Cargo.lock", root / "before-serde-with.lock")
+          PY
+          cargo +1.100.0 update -p serde_with --precise 3.25.0
+          cargo +1.100.0 metadata --locked --all-features --format-version 1 > "$RUNNER_TEMP/chrono-free-metadata.json"
+          python3 - <<'PY'
+          import json, os, tomllib
+          from pathlib import Path
+          root = Path(os.environ["RUNNER_TEMP"])
+          before = tomllib.loads((root / "before-serde-with.lock").read_text())["package"]
+          after = tomllib.loads(Path("Cargo.lock").read_text())["package"]
+          def identity(p):
+              return (p["name"], p["version"], p.get("source"), p.get("checksum"))
+          assert not any(p["name"] == "chrono" or p["name"] == "duckdb" or p["name"] == "arrow" or p["name"].startswith("arrow-") for p in after)
+          assert {p["version"] for p in after if p["name"] == "ecdsa"} == {"0.17.1"}
+          assert {p["version"] for p in after if p["name"] == "serde_json"} == {"1.0.157"}
+          assert {identity(p) for p in after if p["name"] != "serde_with"} <= {identity(p) for p in before}
+          sw, = [p for p in after if p["name"] == "serde_with"]
+          assert sw["version"] == "3.25.0" and "source" not in sw
+          meta = json.loads((root / "chrono-free-metadata.json").read_text())
+          assert not any(p["name"] == "chrono" for p in meta["packages"])
+          print("Full lock and all-feature metadata free of Chrono; no unrelated package identity changed")
+          print("Removed packages:", sorted((p["name"], p["version"]) for p in before if identity(p) not in {identity(q) for q in after}))
+          PY
+          git diff -- Cargo.toml Cargo.lock
+          # Explicitly allow only the derived public source in this disposable
+          # build context; keep the original secret exclusions after it.
+          python3 - <<'PY'
+          from pathlib import Path
+          p = Path(".dockerignore")
+          s = p.read_text()
+          marker = "# Deny accidental secret material"
+          assert s.count(marker) == 1
+          p.write_text(s.replace(marker, "!qualification-source/\n!qualification-source/serde_with/\n!qualification-source/serde_with/**\n\n" + marker))
+          p = Path("Dockerfile")
+          s = p.read_text()
+          marker = "COPY src/ ./src/"
+          assert s.count(marker) == 1
+          p.write_text(s.replace(marker, "COPY qualification-source/serde_with/ ./qualification-source/serde_with/\n" + marker))
+          PY
       - name: Build release denial image and disposable native candidate with shared build stage
         run: |
           set -eu
