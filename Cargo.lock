@@ -618,7 +618,7 @@ dependencies = [
 [[package]]
 name = "dpop-verifier"
 version = "4.4.1"
-source = "git+https://github.com/sednalabs/mcp-toolkit-rs?rev=b48d2d1e6f6b6f42555415e6b2c08e448e0bc371#b48d2d1e6f6b6f42555415e6b2c08e448e0bc371"
+source = "git+https://github.com/sednalabs/mcp-toolkit-rs?rev=ddf44be25a5270561ad8da5640ccfad38d387ef1#ddf44be25a5270561ad8da5640ccfad38d387ef1"
 dependencies = [
  "async-trait",
  "base64 0.22.1",
@@ -1670,7 +1670,7 @@ checksum = "47e1ffaa40ddd1f3ed91f717a33c8c0ee23fff369e3aa8772b9605cc1d22f4c3"
 [[package]]
 name = "mcp-toolkit-auth"
 version = "0.1.0"
-source = "git+https://github.com/sednalabs/mcp-toolkit-rs?rev=b48d2d1e6f6b6f42555415e6b2c08e448e0bc371#b48d2d1e6f6b6f42555415e6b2c08e448e0bc371"
+source = "git+https://github.com/sednalabs/mcp-toolkit-rs?rev=ddf44be25a5270561ad8da5640ccfad38d387ef1#ddf44be25a5270561ad8da5640ccfad38d387ef1"
 dependencies = [
  "async-trait",
  "axum",
@@ -1702,7 +1702,7 @@ dependencies = [
 [[package]]
 name = "mcp-toolkit-core"
 version = "0.1.0"
-source = "git+https://github.com/sednalabs/mcp-toolkit-rs?rev=b48d2d1e6f6b6f42555415e6b2c08e448e0bc371#b48d2d1e6f6b6f42555415e6b2c08e448e0bc371"
+source = "git+https://github.com/sednalabs/mcp-toolkit-rs?rev=ddf44be25a5270561ad8da5640ccfad38d387ef1#ddf44be25a5270561ad8da5640ccfad38d387ef1"
 dependencies = [
  "base64 0.23.1",
  "rmcp",
@@ -1714,7 +1714,7 @@ dependencies = [
 [[package]]
 name = "mcp-toolkit-http"
 version = "0.1.0"
-source = "git+https://github.com/sednalabs/mcp-toolkit-rs?rev=b48d2d1e6f6b6f42555415e6b2c08e448e0bc371#b48d2d1e6f6b6f42555415e6b2c08e448e0bc371"
+source = "git+https://github.com/sednalabs/mcp-toolkit-rs?rev=ddf44be25a5270561ad8da5640ccfad38d387ef1#ddf44be25a5270561ad8da5640ccfad38d387ef1"
 dependencies = [
  "axum",
  "futures",
@@ -1731,7 +1731,7 @@ dependencies = [
 [[package]]
 name = "mcp-toolkit-observability"
 version = "0.1.0"
-source = "git+https://github.com/sednalabs/mcp-toolkit-rs?rev=b48d2d1e6f6b6f42555415e6b2c08e448e0bc371#b48d2d1e6f6b6f42555415e6b2c08e448e0bc371"
+source = "git+https://github.com/sednalabs/mcp-toolkit-rs?rev=ddf44be25a5270561ad8da5640ccfad38d387ef1#ddf44be25a5270561ad8da5640ccfad38d387ef1"
 dependencies = [
  "once_cell",
  "regex",
@@ -1744,7 +1744,7 @@ dependencies = [
 [[package]]
 name = "mcp-toolkit-policy-core"
 version = "0.1.0"
-source = "git+https://github.com/sednalabs/mcp-toolkit-rs?rev=b48d2d1e6f6b6f42555415e6b2c08e448e0bc371#b48d2d1e6f6b6f42555415e6b2c08e448e0bc371"
+source = "git+https://github.com/sednalabs/mcp-toolkit-rs?rev=ddf44be25a5270561ad8da5640ccfad38d387ef1#ddf44be25a5270561ad8da5640ccfad38d387ef1"
 dependencies = [
  "regex",
  "serde",
@@ -1754,7 +1754,7 @@ dependencies = [
 [[package]]
 name = "mcp-toolkit-policy-ffi"
 version = "0.1.0"
-source = "git+https://github.com/sednalabs/mcp-toolkit-rs?rev=b48d2d1e6f6b6f42555415e6b2c08e448e0bc371#b48d2d1e6f6b6f42555415e6b2c08e448e0bc371"
+source = "git+https://github.com/sednalabs/mcp-toolkit-rs?rev=ddf44be25a5270561ad8da5640ccfad38d387ef1#ddf44be25a5270561ad8da5640ccfad38d387ef1"
 dependencies = [
  "libloading",
  "mcp-toolkit-policy-core",
@@ -1766,7 +1766,7 @@ dependencies = [
 [[package]]
 name = "mcp-toolkit-policy-kernel-adapters"
 version = "0.1.0"
-source = "git+https://github.com/sednalabs/mcp-toolkit-rs?rev=b48d2d1e6f6b6f42555415e6b2c08e448e0bc371#b48d2d1e6f6b6f42555415e6b2c08e448e0bc371"
+source = "git+https://github.com/sednalabs/mcp-toolkit-rs?rev=ddf44be25a5270561ad8da5640ccfad38d387ef1#ddf44be25a5270561ad8da5640ccfad38d387ef1"
 dependencies = [
  "mcp-toolkit-policy-core",
  "serde",
@@ -1776,7 +1776,7 @@ dependencies = [
 [[package]]
 name = "mcp-toolkit-policy-runtime"
 version = "0.1.0"
-source = "git+https://github.com/sednalabs/mcp-toolkit-rs?rev=b48d2d1e6f6b6f42555415e6b2c08e448e0bc371#b48d2d1e6f6b6f42555415e6b2c08e448e0bc371"
+source = "git+https://github.com/sednalabs/mcp-toolkit-rs?rev=ddf44be25a5270561ad8da5640ccfad38d387ef1#ddf44be25a5270561ad8da5640ccfad38d387ef1"
 dependencies = [
  "mcp-toolkit-policy-core",
  "mcp-toolkit-policy-ffi",
@@ -1787,7 +1787,7 @@ dependencies = [
 [[package]]
 name = "mcp-toolkit-postgres"
 version = "0.1.0"
-source = "git+https://github.com/sednalabs/mcp-toolkit-rs?rev=b48d2d1e6f6b6f42555415e6b2c08e448e0bc371#b48d2d1e6f6b6f42555415e6b2c08e448e0bc371"
+source = "git+https://github.com/sednalabs/mcp-toolkit-rs?rev=ddf44be25a5270561ad8da5640ccfad38d387ef1#ddf44be25a5270561ad8da5640ccfad38d387ef1"
 dependencies = [
  "form_urlencoded",
  "rustls",
@@ -1800,7 +1800,7 @@ dependencies = [
 [[package]]
 name = "mcp-toolkit-scratchpad"
 version = "0.1.0"
-source = "git+https://github.com/sednalabs/mcp-toolkit-rs?rev=b48d2d1e6f6b6f42555415e6b2c08e448e0bc371#b48d2d1e6f6b6f42555415e6b2c08e448e0bc371"
+source = "git+https://github.com/sednalabs/mcp-toolkit-rs?rev=ddf44be25a5270561ad8da5640ccfad38d387ef1#ddf44be25a5270561ad8da5640ccfad38d387ef1"
 dependencies = [
  "cc",
  "libduckdb-sys",
@@ -1816,7 +1816,7 @@ dependencies = [
 [[package]]
 name = "mcp-toolkit-testing"
 version = "0.1.0"
-source = "git+https://github.com/sednalabs/mcp-toolkit-rs?rev=b48d2d1e6f6b6f42555415e6b2c08e448e0bc371#b48d2d1e6f6b6f42555415e6b2c08e448e0bc371"
+source = "git+https://github.com/sednalabs/mcp-toolkit-rs?rev=ddf44be25a5270561ad8da5640ccfad38d387ef1#ddf44be25a5270561ad8da5640ccfad38d387ef1"
 dependencies = [
  "http",
  "mcp-toolkit-core",
