@@ -11,6 +11,7 @@ on:
       - 'src/**'
       - 'spec/**'
       - scripts/qualify_packaged_quota.py
+      - scripts/qualify_oauth_edge.py
       - deploy/postgres/ga4-read-quota.sql
       - deploy/postgres/ga4-scratchpad-shards.sql
       - deploy/postgres/ga4-native-oauth-custody.sql
@@ -30,6 +31,7 @@ on:
       - 'src/**'
       - 'spec/**'
       - scripts/qualify_packaged_quota.py
+      - scripts/qualify_oauth_edge.py
       - deploy/postgres/ga4-read-quota.sql
       - deploy/postgres/ga4-scratchpad-shards.sql
       - deploy/postgres/ga4-native-oauth-custody.sql
@@ -230,7 +232,10 @@ jobs:
       - name: Qualify packaged native OAuth candidate without enabling release image
         run: |
           set -eu
-          python3 -m py_compile scripts/qualify_packaged_quota.py
+          python3 -m py_compile scripts/qualify_packaged_quota.py scripts/qualify_oauth_edge.py
+          # Fixture-only OS package, never added to the release image.
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends nginx-light
           context="$(mktemp -d)"
           trap 'rm -rf "$context"; docker image rm ga4-mcp:native-qualification >/dev/null 2>&1 || true' EXIT
           git archive HEAD | tar -x -C "$context"

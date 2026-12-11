@@ -10,6 +10,7 @@ import hashlib
 import sys
 from urllib.parse import parse_qs, urlencode, urlsplit
 from concurrent.futures import ThreadPoolExecutor
+from qualify_oauth_edge import qualify_edge
 import glob
 import http.client
 import http.server
@@ -430,7 +431,11 @@ def main(root, hosted=False, native=False):
                                   "redirect_uris": [native_issuer + "/oauth/provider/callback"]}}
                 registration = {"issuer": native_issuer, "clients": [
                     {"client_id": "fixture-client",
-                     "redirect_uris": ["http://127.0.0.1:5555/callback"]}],
+                     "redirect_uris": ["http://127.0.0.1:5555/callback"]},
+                    {"client_id": "fixture-noisy",
+                     "redirect_uris": ["http://127.0.0.1:5556/callback"]},
+                    {"client_id": "fixture-third",
+                     "redirect_uris": ["http://127.0.0.1:5557/callback"]}],
                     "cluster_id": cluster_id, "database": DATABASE,
                     "environment": "fixture", "deployment": "native-oauth-custody"}
                 files = {**custody_keys, "config.json": json.dumps(registration).encode(),
@@ -503,6 +508,12 @@ def main(root, hosted=False, native=False):
             a, ip_a = start(image=candidate)
             b, ip_b = start(image=candidate)
             assert ip_a != ip_b
+            # No host ports are published; only the trusted bridge gateway
+            # can reach the candidate via the existing CIDR guard.
+            for cid in (a, b):
+                info = json.loads(run("docker", "inspect", cid))[0]
+                assert not any((info["NetworkSettings"].get("Ports") or {}).values())
+            qualify_edge(root, cert, key, ca, (ip_a, ip_b))
             assert psql("SELECT count(*) FROM pg_stat_ssl s JOIN pg_stat_activity a "
                         "USING (pid) WHERE s.ssl AND a.usename='fixture_runtime';") == "4"
             verifier = "dBjftJeZ4CVP-mB92K27uhbUJU1p1r_wW1gFWFOEjXk"
@@ -540,15 +551,60 @@ def main(root, hosted=False, native=False):
             assert status == 200 and json.loads(data)["issuer"] == native_issuer
             status, _, data = browser(ip_b, "/.well-known/oauth-protected-resource/mcp")
             assert status == 200 and json.loads(data)["resource"] == RESOURCE
-            codes = {}
-            for mode in ("wrong-issuer", "wrong-audience", "wrong-nonce", "bad-signature",
-                         "wrong-scope", "a", "b"):
-                status, headers, _ = browser(ip_a, "/oauth/authorize", query={
-                    "response_type": "code", "client_id": "fixture-client",
-                    "redirect_uri": redirect, "resource": RESOURCE, "state": mode,
+            def begin(ip, client_id, callback_uri, state):
+                return browser(ip, "/oauth/authorize", query={
+                    "response_type": "code", "client_id": client_id,
+                    "redirect_uri": callback_uri, "resource": RESOURCE, "state": state,
                     "scope": "ga4:read", "code_challenge": challenge,
                     "code_challenge_method": "S256"})
+
+            def capacity_denied(reply):
+                status, headers, data = reply
+                assert status == 503
+                assert json.loads(data)["error"] == "temporarily_unavailable"
+                assert not any(k.lower() in ("location", "set-cookie") for k, _ in headers)
+
+            codes = {}
+            reserved_b = None
+            for mode in ("wrong-issuer", "wrong-audience", "wrong-nonce", "bad-signature",
+                         "wrong-scope", "a", "b"):
+                if mode == "b":
+                    assert reserved_b is not None
+                    status, headers, _ = reserved_b
+                else:
+                    status, headers, _ = begin(ip_a, "fixture-client", redirect, mode)
                 assert 300 <= status < 400
+                if mode == "a":
+                    # Keep this legitimate transaction across both capacity caps.
+                    noisy_redirect = "http://127.0.0.1:5556/callback"
+                    third_redirect = "http://127.0.0.1:5557/callback"
+                    replicas = (ip_a, ip_b)
+                    admission_started = time.monotonic()
+                    for i in range(32):
+                        assert 300 <= begin(replicas[i % 2], "fixture-noisy",
+                                            noisy_redirect, f"noisy-{i}")[0] < 400
+                    capacity_denied(begin(ip_b, "fixture-noisy", noisy_redirect, "overflow"))
+                    # Another legitimate transaction must still be admitted.
+                    reserved_b = begin(ip_b, "fixture-client", redirect, "b")
+                    assert 300 <= reserved_b[0] < 400
+                    # 32 noisy + two legitimate occupy at least 34 of 64 slots.
+                    # Earlier negative cases may have unexpired state too.
+                    third_count = 0
+                    for i in range(31):
+                        reply = begin(replicas[i % 2], "fixture-third",
+                                      third_redirect, f"third-{i}")
+                        if reply[0] == 503:
+                            capacity_denied(reply)
+                            break
+                        assert 300 <= reply[0] < 400
+                        third_count += 1
+                    else:
+                        raise AssertionError("global admission cap did not deny")
+                    assert 1 <= third_count <= 30
+                    capacity_denied(begin(ip_a, "fixture-client", redirect, "global-overflow"))
+                    assert time.monotonic() - admission_started < 180
+                    # Both legitimate transactions must complete callback,
+                    # consent and redemption through independent replicas.
                 location = header(headers, "Location")
                 assert urlsplit(location).hostname == "accounts.google.com"
                 params = fields(location)
@@ -594,6 +650,11 @@ def main(root, hosted=False, native=False):
                 assert status == 200 and header(headers, "Cache-Control") == "no-store"
                 grants[mode] = json.loads(data)
                 assert grants[mode]["scope"] == "ga4:read"
+                if mode == "a":
+                    # Code consumption releases capacity after replacement,
+                    # while the other legitimate code remains valid.
+                    assert 300 <= begin(ip_c, "fixture-client", redirect,
+                                        "released-slot")[0] < 400
             meta = {"io.modelcontextprotocol/protocolVersion": "2026-07-28",
                     "io.modelcontextprotocol/clientInfo": {"name": "packaged-native", "version": "1"},
                     "io.modelcontextprotocol/clientCapabilities": {}}
@@ -646,7 +707,9 @@ def main(root, hosted=False, native=False):
             assert request(ip_c, "/mcp", report, token_b)[0] in (401, 503)
             print("Qualified packaged native OAuth: release denial, TLS custody, signed browser "
                   "PKCE and consent, independent replicas, restart, provider and MCP rotation, "
-                  "revocation, identity isolation, shared quota and outage")
+                  "revocation, identity isolation, shared quota and outage; "
+                  "registered-client/global admission, preserved legitimate "
+                  "transactions and capacity release after code redemption")
             return
 
         if hosted:
