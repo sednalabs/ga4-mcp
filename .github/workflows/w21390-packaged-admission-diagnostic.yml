@@ -1,4 +1,4 @@
-name: w19594 immutable source candidate (diagnostic only)
+name: w19594 immutable source receipt (diagnostic only)
 on:
   push:
     branches: [w21390-packaged-admission-fixture]
@@ -8,9 +8,6 @@ jobs:
   source-receipt:
     runs-on: ubuntu-24.04
     timeout-minutes: 10
-    if: github.repository == 'sednalabs/ga4-mcp' && github.ref == 'refs/heads/w21390-packaged-admission-fixture'
-    permissions:
-      contents: write
     steps:
       - name: Derive review-only source from registry checksum
         run: |
@@ -80,41 +77,3 @@ jobs:
           include-hidden-files: true
           if-no-files-found: error
           retention-days: 7
-
-      # Only this isolated job may create the immutable review source branch.
-      # The downloaded crate is checksum-verified and never executed.
-      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
-        with:
-          path: source-custody-repo
-          persist-credentials: true
-      - name: Create exact review-only Git source (no main update)
-        shell: bash
-        run: |
-          set -euo pipefail
-          source_dir="$RUNNER_TEMP/source-receipt/source"
-          receipt="$RUNNER_TEMP/source-receipt/manifest.json"
-          echo "41feb8f5a93faa948d26af1d00acb73f2b25032c73701afd435dcdddc232653f  $receipt" | sha256sum --check
-          echo "d192e7d078b2cfb00f325dd7cec6976dc46a8e2b513d463b36968e5e8ed6910c  $source_dir/Cargo.toml" | sha256sum --check
-          cd "$GITHUB_WORKSPACE/source-custody-repo"
-          target=refs/heads/w19594-serde-with-3.25.0-chrono-free-source
-          expected_tree=bfc2d3bfd2745a1650da9f165616855151b5e6e5
-          existing="$(git ls-remote --heads origin "$target")"
-          if test -n "$existing"; then
-            git fetch --depth=1 origin "$target"
-            test "$(git rev-parse FETCH_HEAD^{tree})" = "$expected_tree"
-            printf 'Exact immutable candidate already exists: %s\n' "$(git rev-parse FETCH_HEAD)"
-            exit 0
-          fi
-          git switch --orphan source-custody-candidate
-          test -z "$(git status --porcelain)"
-          cp -a "$source_dir/." .
-          find . -path './.git' -prune -o -type f -exec chmod 0644 {} +
-          git add -f -- .
-          test "$(git write-tree)" = "$expected_tree"
-          test "$(git ls-files | wc -l)" -eq 171
-          git config user.name "github-actions[bot]"
-          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
-          git -c commit.gpgsign=false commit -m 'Review candidate: serde_with 3.25.0 without optional Chrono edge (w19594)' -m 'Registry SHA256 56cb1ca7c93ae63d6439b5250f6b6b040f7e121f32e5dd2f5d523dd4149b3204; exact verified source tree bfc2d3bfd2745a1650da9f165616855151b5e6e5. Only normalized Cargo.toml differs; source and licenses byte-identical. No production admission or publication implied.'
-          git push origin "HEAD:$target"
-          test "$(git ls-remote --heads origin "$target" | cut -f1)" = "$(git rev-parse HEAD)"
-          printf 'Immutable source candidate: %s tree %s\n' "$(git rev-parse HEAD)" "$expected_tree"
