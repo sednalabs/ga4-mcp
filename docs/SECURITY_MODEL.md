@@ -139,14 +139,14 @@ candidate tests exercise this binding; final security and release gates remain.
 
 ### Time-bounded dependency maintenance decision
 
-The migration adopts the existing toolkit decision for the identical locked
-Chrono 0.4.45 informational unmaintained notice (RUSTSEC-2026-0543), not a
-vulnerability waiver. Scope and expiry are enforced with the unchanged toolkit
-validator and tests. The exception expires at 2026-12-18 00:00 UTC, with no
-extension beyond the existing toolkit decision; package/version changes or
-additional ignored advisories fail validation. Removal is tracked in Ops
-w19008 and w19594. All vulnerability, license, source and yanked-package checks
-remain enabled. No production hosted scratchpad enablement is implied.
+The Chrono 0.4.45 maintenance notice (RUSTSEC-2026-0543) was previously
+bounded through 2026-12-18 UTC. The native DuckDB and dependency migration
+removes Chrono from the locked graph and removes all matching advisory ignores
+and the exception record together; no extension or new suppression. The
+immutable serde_with source and its bounded custody are separately tracked
+in w19594/w21049; see dependency-governance.md. All vulnerability, license,
+source and yanked-package checks remain enabled. No production hosted
+scratchpad or native OAuth activation is implied.
 
 ## Opt-in stateless read-only HTTP
 

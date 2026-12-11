@@ -49,6 +49,10 @@ jobs:
           version="$(python -c 'import tomllib; print(tomllib.load(open("Cargo.toml","rb"))["package"]["version"])')"
           test "$GITHUB_REF_NAME" = "v$version"
           git merge-base --is-ancestor HEAD refs/remotes/origin/main
+          if test -f .cargo/source-custody.toml; then
+            echo "Release publication is blocked while temporary dependency source custody is active" >&2
+            exit 1
+          fi
 
       - uses: dtolnay/rust-toolchain@29eef336d9b2848a0b548edc03f92a220660cdb8
         with:

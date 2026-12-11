@@ -1,0 +1,12 @@
+# Review candidate; the exact source-admission decision is tracked in Ops.
+[serde_with]
+owner = "Sedna Labs maintainers"
+work_item = "w19594/w21049"
+recorded_on = 2026-12-11
+expires = 2027-01-09
+version = "3.25.0"
+url = "https://github.com/sednalabs/ga4-mcp"
+rev = "0f467dccf6568b4913ba6be4f91825313cc62272"
+tree = "bfc2d3bfd2745a1650da9f165616855151b5e6e5"
+registry_sha256 = "56cb1ca7c93ae63d6439b5250f6b6b040f7e121f32e5dd2f5d523dd4149b3204"
+manifest_sha256 = "d192e7d078b2cfb00f325dd7cec6976dc46a8e2b513d463b36968e5e8ed6910c"

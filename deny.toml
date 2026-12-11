@@ -5,8 +5,7 @@ all-features = true
 [advisories]
 version = 2
 yanked = "deny"
-# Exact inherited maintenance notice only; validator enforces version and expiry.
-ignore = ["RUSTSEC-2026-0543"]
+ignore = []
 
 [licenses]
 version = 2
@@ -41,4 +40,5 @@ allow-registry = ["https://github.com/rust-lang/crates.io-index"]
 allow-git = [
   "https://github.com/sednalabs/mcp-toolkit-rs",
   "https://github.com/sednalabs/rust-sdk",
+  "https://github.com/sednalabs/ga4-mcp", # exact serde_with source constrained by custody preflight
 ]

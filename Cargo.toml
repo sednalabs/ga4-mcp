@@ -18,17 +18,16 @@ async-trait = "0.1.92"
 axum = "0.8.8"
 axum-server = { version = "0.8.0", features = ["tls-rustls"] }
 clap = { version = "4.5.60", features = ["derive", "env"] }
-duckdb = { version = "~1.10506.1", default-features = false, features = ["bundled"] }
 google-cloud-auth = { version = "=1.19.0", default-features = false }
 ipnet = "2.11.0"
-mcp-toolkit-http = { git = "https://github.com/sednalabs/mcp-toolkit-rs", rev = "65b6a3c2dbd6b201fd2a873a8fe45b7ce81ebaa5", package = "mcp-toolkit-http", features = ["session"] }
-mcp-toolkit-core = { git = "https://github.com/sednalabs/mcp-toolkit-rs", rev = "65b6a3c2dbd6b201fd2a873a8fe45b7ce81ebaa5", package = "mcp-toolkit-core" }
-mcp-toolkit-auth = { git = "https://github.com/sednalabs/mcp-toolkit-rs", rev = "65b6a3c2dbd6b201fd2a873a8fe45b7ce81ebaa5", package = "mcp-toolkit-auth" }
-mcp-toolkit-observability = { git = "https://github.com/sednalabs/mcp-toolkit-rs", rev = "65b6a3c2dbd6b201fd2a873a8fe45b7ce81ebaa5", package = "mcp-toolkit-observability", features = ["tracing-bridge"] }
-mcp-toolkit-policy-core = { git = "https://github.com/sednalabs/mcp-toolkit-rs", rev = "65b6a3c2dbd6b201fd2a873a8fe45b7ce81ebaa5", package = "mcp-toolkit-policy-core" }
-mcp-toolkit-policy-runtime = { git = "https://github.com/sednalabs/mcp-toolkit-rs", rev = "65b6a3c2dbd6b201fd2a873a8fe45b7ce81ebaa5", package = "mcp-toolkit-policy-runtime" }
-mcp-toolkit-postgres = { git = "https://github.com/sednalabs/mcp-toolkit-rs", rev = "65b6a3c2dbd6b201fd2a873a8fe45b7ce81ebaa5", package = "mcp-toolkit-postgres" }
-mcp-toolkit-scratchpad = { git = "https://github.com/sednalabs/mcp-toolkit-rs", rev = "65b6a3c2dbd6b201fd2a873a8fe45b7ce81ebaa5", package = "mcp-toolkit-scratchpad", features = ["tokio"] }
+mcp-toolkit-http = { git = "https://github.com/sednalabs/mcp-toolkit-rs", rev = "ddf44be25a5270561ad8da5640ccfad38d387ef1", package = "mcp-toolkit-http", features = ["session"] }
+mcp-toolkit-core = { git = "https://github.com/sednalabs/mcp-toolkit-rs", rev = "ddf44be25a5270561ad8da5640ccfad38d387ef1", package = "mcp-toolkit-core" }
+mcp-toolkit-auth = { git = "https://github.com/sednalabs/mcp-toolkit-rs", rev = "ddf44be25a5270561ad8da5640ccfad38d387ef1", package = "mcp-toolkit-auth" }
+mcp-toolkit-observability = { git = "https://github.com/sednalabs/mcp-toolkit-rs", rev = "ddf44be25a5270561ad8da5640ccfad38d387ef1", package = "mcp-toolkit-observability", features = ["tracing-bridge"] }
+mcp-toolkit-policy-core = { git = "https://github.com/sednalabs/mcp-toolkit-rs", rev = "ddf44be25a5270561ad8da5640ccfad38d387ef1", package = "mcp-toolkit-policy-core" }
+mcp-toolkit-policy-runtime = { git = "https://github.com/sednalabs/mcp-toolkit-rs", rev = "ddf44be25a5270561ad8da5640ccfad38d387ef1", package = "mcp-toolkit-policy-runtime" }
+mcp-toolkit-postgres = { git = "https://github.com/sednalabs/mcp-toolkit-rs", rev = "ddf44be25a5270561ad8da5640ccfad38d387ef1", package = "mcp-toolkit-postgres" }
+mcp-toolkit-scratchpad = { git = "https://github.com/sednalabs/mcp-toolkit-rs", rev = "ddf44be25a5270561ad8da5640ccfad38d387ef1", package = "mcp-toolkit-scratchpad", features = ["tokio"] }
 reqwest = { version = "0.13.5", default-features = false, features = ["json", "form", "http2", "query", "rustls", "stream"] }
 ring = "=0.17.14"
 rmcp = { version = "=3.9.0", features = ["server", "macros", "schemars", "transport-io", "transport-streamable-http-server", "transport-streamable-http-server-session", "elicitation"] }
@@ -51,10 +50,12 @@ rustix = { version = "=1.1.6", features = ["fs"], optional = true }
 [dev-dependencies]
 rmcp = { version = "=3.9.0", features = ["client", "transport-streamable-http-client-reqwest"] }
 jsonwebtoken = { version = "=11.1.0", features = ["aws_lc_rs"] }
-mcp-toolkit-testing = { git = "https://github.com/sednalabs/mcp-toolkit-rs", rev = "65b6a3c2dbd6b201fd2a873a8fe45b7ce81ebaa5", package = "mcp-toolkit-testing" }
+mcp-toolkit-testing = { git = "https://github.com/sednalabs/mcp-toolkit-rs", rev = "ddf44be25a5270561ad8da5640ccfad38d387ef1", package = "mcp-toolkit-testing" }
 
 # Match the toolkit's immutable reviewed RMCP patch; Cargo does not inherit
 # dependency-workspace patch tables into the consumer's root manifest.
 [patch.crates-io]
-rmcp = { git = "https://github.com/sednalabs/rust-sdk", rev = "31e83f4f752001d2afc386254a4d17b5eab5f419" } # DevSkim: ignore DS173237 because this immutable public commit ID is source identity, not a credential.
-rmcp-macros = { git = "https://github.com/sednalabs/rust-sdk", rev = "31e83f4f752001d2afc386254a4d17b5eab5f419" } # DevSkim: ignore DS173237 because this immutable public commit ID is source identity, not a credential.
+rmcp = { git = "https://github.com/sednalabs/rust-sdk", rev = "2ba02e79829d90f08fa7b6588f6b94a2eb85d0a7" } # DevSkim: ignore DS173237 because this immutable public commit ID is source identity, not a credential.
+rmcp-macros = { git = "https://github.com/sednalabs/rust-sdk", rev = "2ba02e79829d90f08fa7b6588f6b94a2eb85d0a7" } # DevSkim: ignore DS173237 because this immutable public commit ID is source identity, not a credential.
+oauth2 = { git = "https://github.com/sednalabs/mcp-toolkit-rs", rev = "574a0eb774579d10a961aac93f1f8e88001923f5" }
+serde_with = { git = "https://github.com/sednalabs/ga4-mcp", rev = "0f467dccf6568b4913ba6be4f91825313cc62272" }

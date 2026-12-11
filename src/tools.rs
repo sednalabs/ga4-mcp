@@ -9,9 +9,8 @@ use std::{
     hash::{Hash, Hasher},
 };
 
-use duckdb::arrow::datatypes::DataType as DuckDataType;
-use duckdb::types::Value as DuckValue;
 use mcp_toolkit_observability::{EventContext, Level, emit_event, safe_error, safe_text};
+use mcp_toolkit_scratchpad::ScratchpadConnection;
 use rmcp::handler::server::tool::{InputResponses, RequestState};
 use rmcp::handler::server::wrapper::Parameters;
 use rmcp::model::{CallToolResponse, CallToolResult};
@@ -5518,84 +5517,64 @@ fn projection_scratchpad_error(error: AnalyticsError) -> ScratchpadError {
     }
 }
 
-fn query_row_count(conn: &duckdb::Connection, sql: &str) -> Result<usize, AnalyticsError> {
-    let mut stmt = conn.prepare(sql).map_err(|err| {
-        AnalyticsError::ScratchpadEngine(format!(
-            "failed to prepare scratchpad row-count query: {err}"
-        ))
-    })?;
-    let mut rows = stmt.query([]).map_err(|err| {
+fn query_row_count(conn: &ScratchpadConnection, sql: &str) -> Result<usize, AnalyticsError> {
+    let result = conn.query(sql, &[]).map_err(|err| {
         AnalyticsError::ScratchpadEngine(format!(
             "failed to execute scratchpad row-count query: {err}"
         ))
     })?;
-    let Some(row) = rows.next().map_err(|err| {
-        AnalyticsError::ScratchpadEngine(format!("failed to fetch scratchpad row-count row: {err}"))
-    })?
-    else {
-        return Ok(0);
-    };
-
-    let value = row.get_ref(0).map_err(|err| {
-        AnalyticsError::ScratchpadEngine(format!(
-            "failed to decode scratchpad row-count value: {err}"
-        ))
-    })?;
-    Ok(duck_value_to_usize(DuckValue::from(value)))
+    let count = result
+        .rows
+        .first()
+        .and_then(|row| row.first())
+        .and_then(Value::as_u64)
+        .ok_or_else(|| AnalyticsError::ScratchpadEngine("invalid scratchpad row count".into()))?;
+    usize::try_from(count).map_err(|_| {
+        AnalyticsError::ScratchpadEngine("scratchpad row count exceeds platform capacity".into())
+    })
 }
 
 fn execute_duckdb_query_rows(
-    conn: &duckdb::Connection,
+    conn: &ScratchpadConnection,
     sql: &str,
 ) -> Result<(Vec<contract::ColumnMeta>, Vec<Map<String, Value>>), AnalyticsError> {
-    let mut stmt = conn.prepare(sql).map_err(|err| {
-        AnalyticsError::ScratchpadEngine(format!("failed to prepare scratchpad query: {err}"))
-    })?;
-    let mut rows = stmt.query([]).map_err(|err| {
+    let result = conn.query(sql, &[]).map_err(|err| {
         AnalyticsError::ScratchpadEngine(format!("failed to execute scratchpad query: {err}"))
     })?;
-
-    let stmt_ref = rows
-        .as_ref()
-        .ok_or_else(|| AnalyticsError::Internal("missing scratchpad statement metadata".into()))?;
-    let column_count = stmt_ref.column_count();
-    let column_names = dedupe_column_names(stmt_ref.column_names());
-    let column_types = (0..column_count)
-        .map(|idx| stmt_ref.column_type(idx))
-        .collect::<Vec<_>>();
-    let columns = (0..column_count)
-        .map(|idx| {
-            contract::ColumnMeta::new(
-                column_names
-                    .get(idx)
-                    .cloned()
-                    .unwrap_or_else(|| format!("column_{}", idx + 1)),
-            )
-            .with_logical_type(duckdb_type_to_logical_type(&column_types[idx]))
-            .with_nullable(true)
+    let names = dedupe_column_names(
+        result
+            .columns
+            .iter()
+            .map(|column| column.name.clone())
+            .collect(),
+    );
+    let columns = result
+        .columns
+        .iter()
+        .zip(&names)
+        .map(|(column, name)| {
+            contract::ColumnMeta::new(name.clone())
+                .with_logical_type(column.logical_type)
+                .with_nullable(true)
         })
-        .collect::<Vec<_>>();
-
-    let mut projected_rows = Vec::new();
-    while let Some(row) = rows.next().map_err(|err| {
-        AnalyticsError::ScratchpadEngine(format!("failed to fetch scratchpad query row: {err}"))
-    })? {
-        let mut projected = Map::new();
-        for idx in 0..column_count {
-            let value = row.get_ref(idx).map_err(|err| {
-                AnalyticsError::ScratchpadEngine(format!(
-                    "failed to decode scratchpad column value: {err}"
-                ))
-            })?;
-            projected.insert(
-                column_names[idx].clone(),
-                duck_value_to_json(DuckValue::from(value))?,
-            );
-        }
-        projected_rows.push(projected);
-    }
-
-    Ok((columns, projected_rows))
+        .collect();
+    let rows = result
+        .rows
+        .into_iter()
+        .map(|row| {
+            if row.len() != names.len() {
+                return Err(AnalyticsError::Internal(
+                    "scratchpad row width mismatch".into(),
+                ));
+            }
+            Ok(names
+                .iter()
+                .cloned()
+                .zip(row)
+                .collect::<Map<String, Value>>())
+        })
+        .collect::<Result<Vec<_>, _>>()?;
+    Ok((columns, rows))
 }
 
 fn dedupe_column_names(raw: Vec<String>) -> Vec<String> {
@@ -5662,133 +5641,6 @@ fn scratchpad_query_hash(
         "session_id": session_id.trim(),
         "sql": trim_sql_for_subquery(sql),
     }))
-}
-
-fn duckdb_type_to_logical_type(data_type: &DuckDataType) -> &'static str {
-    match data_type {
-        DuckDataType::Boolean => "boolean",
-        DuckDataType::Int8
-        | DuckDataType::Int16
-        | DuckDataType::Int32
-        | DuckDataType::Int64
-        | DuckDataType::UInt8
-        | DuckDataType::UInt16
-        | DuckDataType::UInt32
-        | DuckDataType::UInt64 => "integer",
-        DuckDataType::Float16
-        | DuckDataType::Float32
-        | DuckDataType::Float64
-        | DuckDataType::Decimal128(_, _)
-        | DuckDataType::Decimal256(_, _) => "number",
-        DuckDataType::Date32 | DuckDataType::Date64 => "date",
-        DuckDataType::Timestamp(_, _) => "datetime",
-        DuckDataType::Time32(_) | DuckDataType::Time64(_) => "time",
-        DuckDataType::Binary | DuckDataType::LargeBinary | DuckDataType::FixedSizeBinary(_) => {
-            "blob"
-        }
-        DuckDataType::List(_)
-        | DuckDataType::LargeList(_)
-        | DuckDataType::FixedSizeList(_, _)
-        | DuckDataType::Struct(_)
-        | DuckDataType::Map(_, _)
-        | DuckDataType::Union(_, _)
-        | DuckDataType::Dictionary(_, _) => "json",
-        _ => "string",
-    }
-}
-
-fn duck_value_to_json(value: DuckValue) -> Result<Value, AnalyticsError> {
-    Ok(match value {
-        DuckValue::Null => Value::Null,
-        DuckValue::Boolean(raw) => Value::Bool(raw),
-        DuckValue::TinyInt(raw) => json!(raw),
-        DuckValue::SmallInt(raw) => json!(raw),
-        DuckValue::Int(raw) => json!(raw),
-        DuckValue::BigInt(raw) => json!(raw),
-        DuckValue::HugeInt(raw) => Value::String(raw.to_string()),
-        DuckValue::UHugeInt(raw) => Value::String(raw.to_string()),
-        DuckValue::UTinyInt(raw) => json!(raw),
-        DuckValue::USmallInt(raw) => json!(raw),
-        DuckValue::UInt(raw) => json!(raw),
-        DuckValue::UBigInt(raw) => json!(raw),
-        DuckValue::Float(raw) => serde_json::Number::from_f64(raw as f64)
-            .map(Value::Number)
-            .unwrap_or_else(|| Value::String(raw.to_string())),
-        DuckValue::Double(raw) => serde_json::Number::from_f64(raw)
-            .map(Value::Number)
-            .unwrap_or_else(|| Value::String(raw.to_string())),
-        DuckValue::Decimal(raw) => Value::String(raw.to_string()),
-        DuckValue::Timestamp(_, raw) => json!(raw),
-        DuckValue::Text(raw) => Value::String(raw),
-        DuckValue::Blob(raw) => Value::String(format!("0x{}", bytes_to_hex(&raw))),
-        DuckValue::Date32(raw) => json!(raw),
-        DuckValue::Time64(_, raw) => json!(raw),
-        DuckValue::Interval {
-            months,
-            days,
-            nanos,
-        } => json!({
-            "months": months,
-            "days": days,
-            "nanos": nanos
-        }),
-        DuckValue::List(raw) | DuckValue::Array(raw) => Value::Array(
-            raw.into_iter()
-                .map(duck_value_to_json)
-                .collect::<Result<_, _>>()?,
-        ),
-        DuckValue::Struct(raw) => Value::Object(
-            raw.iter()
-                .map(|(key, value)| Ok((key.clone(), duck_value_to_json(value.clone())?)))
-                .collect::<Result<_, AnalyticsError>>()?,
-        ),
-        DuckValue::Map(raw) => Value::Array(
-            raw.iter()
-                .map(|(key, value)| {
-                    Ok(json!({
-                        "key": duck_value_to_json(key.clone())?,
-                        "value": duck_value_to_json(value.clone())?,
-                    }))
-                })
-                .collect::<Result<_, AnalyticsError>>()?,
-        ),
-        DuckValue::Union(raw) => duck_value_to_json(*raw)?,
-        DuckValue::Enum(raw) => Value::String(raw),
-        _ => {
-            return Err(AnalyticsError::ScratchpadEngine(
-                "unsupported DuckDB result value type".to_string(),
-            ));
-        }
-    })
-}
-
-fn duck_value_to_usize(value: DuckValue) -> usize {
-    match value {
-        DuckValue::TinyInt(raw) => raw.max(0) as usize,
-        DuckValue::SmallInt(raw) => raw.max(0) as usize,
-        DuckValue::Int(raw) => raw.max(0) as usize,
-        DuckValue::BigInt(raw) => raw.max(0) as usize,
-        DuckValue::HugeInt(raw) => usize::try_from(raw).unwrap_or(usize::MAX),
-        DuckValue::UHugeInt(raw) => usize::try_from(raw).unwrap_or(usize::MAX),
-        DuckValue::UTinyInt(raw) => raw as usize,
-        DuckValue::USmallInt(raw) => raw as usize,
-        DuckValue::UInt(raw) => raw as usize,
-        DuckValue::UBigInt(raw) => usize::try_from(raw).unwrap_or(usize::MAX),
-        DuckValue::Float(raw) => raw.max(0.0) as usize,
-        DuckValue::Double(raw) => raw.max(0.0) as usize,
-        DuckValue::Text(raw) => raw.trim().parse::<usize>().unwrap_or(0),
-        _ => 0,
-    }
-}
-
-fn bytes_to_hex(raw: &[u8]) -> String {
-    const HEX: &[u8; 16] = b"0123456789abcdef";
-    let mut out = String::with_capacity(raw.len() * 2);
-    for byte in raw {
-        out.push(HEX[(byte >> 4) as usize] as char);
-        out.push(HEX[(byte & 0x0f) as usize] as char);
-    }
-    out
 }
 
 fn build_run_report_preview_payload(
@@ -7033,42 +6885,28 @@ fn collect_runtime_memory_pressure(
     })
 }
 
-fn probe_duckdb_memory_usage(conn: &duckdb::Connection) -> Result<(u64, u64), AnalyticsError> {
-    let mut stmt = conn
-        .prepare(
-            "SELECT CAST(memory_usage AS VARCHAR), CAST(memory_limit AS VARCHAR)
-             FROM pragma_database_size()",
-        )
-        .map_err(|err| {
-            AnalyticsError::ScratchpadEngine(format!(
-                "failed to prepare duckdb memory usage probe: {err}"
-            ))
-        })?;
-    let mut rows = stmt.query([]).map_err(|err| {
-        AnalyticsError::ScratchpadEngine(format!("failed to execute duckdb memory probe: {err}"))
+fn probe_duckdb_memory_usage(conn: &ScratchpadConnection) -> Result<(u64, u64), AnalyticsError> {
+    let result = conn.query(
+        "SELECT CAST(memory_usage AS VARCHAR), CAST(memory_limit AS VARCHAR) FROM pragma_database_size()",
+        &[],
+    ).map_err(|err| AnalyticsError::ScratchpadEngine(format!("failed to execute duckdb memory probe: {err}")))?;
+    let row = result.rows.first().ok_or_else(|| {
+        AnalyticsError::ScratchpadEngine("duckdb memory probe returned no rows".into())
     })?;
-
-    let Some(row) = rows.next().map_err(|err| {
-        AnalyticsError::ScratchpadEngine(format!("failed to read duckdb memory probe row: {err}"))
-    })?
-    else {
-        return Err(AnalyticsError::ScratchpadEngine(
-            "duckdb memory probe returned no rows".to_string(),
-        ));
-    };
-
-    let used_raw = row.get::<_, String>(0).map_err(|err| {
-        AnalyticsError::ScratchpadEngine(format!("failed to decode duckdb memory usage: {err}"))
-    })?;
-    let limit_raw = row.get::<_, String>(1).map_err(|err| {
-        AnalyticsError::ScratchpadEngine(format!("failed to decode duckdb memory limit: {err}"))
-    })?;
-    let used_bytes = parse_duckdb_size_bytes(&used_raw).ok_or_else(|| {
+    let used_raw = row
+        .first()
+        .and_then(Value::as_str)
+        .ok_or_else(|| AnalyticsError::ScratchpadEngine("invalid duckdb memory usage".into()))?;
+    let limit_raw = row
+        .get(1)
+        .and_then(Value::as_str)
+        .ok_or_else(|| AnalyticsError::ScratchpadEngine("invalid duckdb memory limit".into()))?;
+    let used_bytes = parse_duckdb_size_bytes(used_raw).ok_or_else(|| {
         AnalyticsError::ScratchpadEngine(format!(
             "failed to parse duckdb memory usage value '{used_raw}'"
         ))
     })?;
-    let limit_bytes = parse_duckdb_size_bytes(&limit_raw).ok_or_else(|| {
+    let limit_bytes = parse_duckdb_size_bytes(limit_raw).ok_or_else(|| {
         AnalyticsError::ScratchpadEngine(format!(
             "failed to parse duckdb memory limit value '{limit_raw}'"
         ))
@@ -9271,40 +9109,33 @@ mod tests {
     }
 
     #[test]
-    fn duck_value_to_json_handles_nested_values() {
-        let value = DuckValue::Struct(duckdb::types::OrderedMap::from(vec![
-            ("country".to_string(), DuckValue::Text("US".to_string())),
-            (
-                "metrics".to_string(),
-                DuckValue::List(vec![DuckValue::Int(12), DuckValue::Double(1.25)]),
-            ),
-        ]));
-        let json = duck_value_to_json(value).expect("supported nested value");
-        assert_eq!(json["country"], json!("US"));
-        assert_eq!(json["metrics"][0], json!(12));
-        assert_eq!(json["metrics"][1], json!(1.25));
+    fn native_projection_preserves_nested_values_and_precision() {
+        let conn = ScratchpadConnection::open_in_memory().expect("engine");
+        let (_, rows) = execute_duckdb_query_rows(&conn,
+            "SELECT {'country': 'US', 'metrics': [12.0, 1.25]} AS nested, 340282366920938463463374607431768211455::UHUGEINT AS huge, union_value(n := 42) AS tagged"
+        ).expect("supported native values");
+        assert_eq!(rows[0]["nested"]["country"], json!("US"));
+        assert_eq!(rows[0]["nested"]["metrics"][0], json!("12.00"));
+        assert_eq!(rows[0]["nested"]["metrics"][1], json!("1.25"));
+        assert_eq!(rows[0]["huge"], json!(u128::MAX.to_string()));
+        assert_eq!(rows[0]["tagged"], json!(42));
     }
 
     #[test]
-    fn duck_value_to_json_preserves_unsigned_128_bit_precision() {
-        let value =
-            duck_value_to_json(DuckValue::UHugeInt(u128::MAX)).expect("unsigned huge integer");
-        assert_eq!(value, Value::String(u128::MAX.to_string()));
-    }
-
-    #[test]
-    fn duckdb_type_to_logical_type_maps_common_types() {
-        assert_eq!(duckdb_type_to_logical_type(&DuckDataType::Int64), "integer");
-        assert_eq!(
-            duckdb_type_to_logical_type(&DuckDataType::Float64),
-            "number"
-        );
-        assert_eq!(
-            duckdb_type_to_logical_type(&DuckDataType::Timestamp(
-                duckdb::arrow::datatypes::TimeUnit::Microsecond,
-                None
-            )),
-            "datetime"
-        );
+    fn native_projection_preserves_logical_type_and_aliases() {
+        let conn = ScratchpadConnection::open_in_memory().expect("engine");
+        let (columns, rows) = execute_duckdb_query_rows(
+            &conn,
+            "SELECT 1::BIGINT AS n, 2.5::DOUBLE AS n, TIMESTAMP '1970-01-01' AS at_time",
+        )
+        .expect("native metadata");
+        assert_eq!(columns.len(), 3);
+        assert_eq!(rows[0]["n"], json!(1));
+        assert_eq!(rows[0]["n_2"], json!(2.5));
+        assert_eq!(rows[0]["at_time"], json!(0));
+        let metadata = serde_json::to_value(&columns).expect("metadata");
+        assert_eq!(metadata[0]["logical_type"], json!("integer"));
+        assert_eq!(metadata[1]["logical_type"], json!("number"));
+        assert_eq!(metadata[2]["logical_type"], json!("datetime"));
     }
 }
