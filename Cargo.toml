@@ -58,3 +58,4 @@ mcp-toolkit-testing = { git = "https://github.com/sednalabs/mcp-toolkit-rs", rev
 rmcp = { git = "https://github.com/sednalabs/rust-sdk", rev = "2ba02e79829d90f08fa7b6588f6b94a2eb85d0a7" } # DevSkim: ignore DS173237 because this immutable public commit ID is source identity, not a credential.
 rmcp-macros = { git = "https://github.com/sednalabs/rust-sdk", rev = "2ba02e79829d90f08fa7b6588f6b94a2eb85d0a7" } # DevSkim: ignore DS173237 because this immutable public commit ID is source identity, not a credential.
 oauth2 = { git = "https://github.com/sednalabs/mcp-toolkit-rs", rev = "574a0eb774579d10a961aac93f1f8e88001923f5" }
+serde_with = { git = "https://github.com/sednalabs/ga4-mcp", rev = "0f467dccf6568b4913ba6be4f91825313cc62272" }

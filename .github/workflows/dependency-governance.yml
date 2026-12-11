@@ -11,6 +11,9 @@ on:
       - "osv-scanner.toml"
       - "scripts/advisory_exception_check.py"
       - "scripts/test_advisory_exception_check.py"
+      - ".cargo/source-custody.toml"
+      - "scripts/serde_with_source_check.py"
+      - "scripts/test_serde_with_source_check.py"
       - "scripts/dependency_governance_check.sh"
       - ".github/workflows/dependency-governance.yml"
   push:
@@ -25,6 +28,9 @@ on:
       - "osv-scanner.toml"
       - "scripts/advisory_exception_check.py"
       - "scripts/test_advisory_exception_check.py"
+      - ".cargo/source-custody.toml"
+      - "scripts/serde_with_source_check.py"
+      - "scripts/test_serde_with_source_check.py"
       - "scripts/dependency_governance_check.sh"
       - ".github/workflows/dependency-governance.yml"
   workflow_dispatch:
