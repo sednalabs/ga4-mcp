@@ -16,6 +16,20 @@ workflow for analysis-heavy use cases.
 - [Auth modes](docs/auth-modes.md)
 - [Payload Contract V1](docs/payload-contract-v1.md)
 
+## Where to enforce access
+
+The [stdio entry point](src/main.rs) and [HTTP entry point](src/bin/ga4-mcp-http.rs)
+serve different capability profiles. Keep mutations and BigQuery export
+queries on the explicitly selected local profiles. In the [HTTP runtime](src/http_runtime.rs),
+inbound MCP access and the Google credentials used for reports are distinct.
+Follow the [listener configuration](src/http_config.rs) for bind and TLS rules.
+A reverse proxy cannot grant access to a Google property.
+
+Check discovery and direct calls with a fixture property. An allowed report
+should work, while attempts to invoke local-only tools over HTTP must fail
+before contacting Google. If a hosting change widens the inventory, restore
+the prior profile and listener configuration together.
+
 ## Reference Alignment
 
 Upstream reference: <https://github.com/googleanalytics/google-analytics-mcp>
