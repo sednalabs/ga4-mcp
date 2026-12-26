@@ -1,0 +1,56 @@
+name: GA4 RMCP 3.17 lock bootstrap
+on:
+  push:
+    branches: [dot/w18865-ga4-rmcp317-lock-bootstrap]
+permissions:
+  contents: read
+jobs:
+  lock:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@df4cb1c069e1874edd31b4311f1884172cec0e10
+        with:
+          fetch-depth: 1
+          persist-credentials: false
+      - uses: dtolnay/rust-toolchain@29eef336d9b2848a0b548edc03f92a220660cdb8
+        with:
+          toolchain: 1.100.0
+      - name: Resolve from prior exact lock without a broad update
+        shell: bash
+        run: |
+          set -euo pipefail
+          test "$(git rev-parse HEAD)" = "$GITHUB_SHA"
+          mkdir "$RUNNER_TEMP/ga4-rmcp-lock"
+          cp Cargo.lock "$RUNNER_TEMP/ga4-rmcp-lock/original-Cargo.lock"
+          cargo metadata --format-version 1 > /dev/null
+          cargo metadata --locked --format-version 1 > /dev/null
+          test "$(git diff --name-only)" = Cargo.lock
+          cp Cargo.lock "$RUNNER_TEMP/ga4-rmcp-lock/Cargo.lock"
+          git rev-parse HEAD > "$RUNNER_TEMP/ga4-rmcp-lock/source.txt"
+          cargo tree --locked -e features -i rmcp > "$RUNNER_TEMP/ga4-rmcp-lock/rmcp-tree.txt"
+          python3 - <<'PY'
+          import json, os, pathlib, tomllib
+          root = pathlib.Path(os.environ["RUNNER_TEMP"]) / "ga4-rmcp-lock"
+          def packages(path):
+              return tomllib.loads(path.read_text())["package"]
+          before = packages(root / "original-Cargo.lock")
+          after = packages(root / "Cargo.lock")
+          sdk = "git+https://github.com/sednalabs/rust-sdk?rev=8e189709e96ebb8ff99b6ae776060aad98166b99#8e189709e96ebb8ff99b6ae776060aad98166b99"
+          toolkit = "git+https://github.com/sednalabs/mcp-toolkit-rs?rev=c4a33b64372835a28e92f0144141c9cc690a89e1#c4a33b64372835a28e92f0144141c9cc690a89e1"
+          for name in ("rmcp", "rmcp-macros"):
+              rows = [p for p in after if p["name"] == name]
+              assert len(rows) == 1 and rows[0]["version"] == "3.17.0" and rows[0]["source"] == sdk
+          assert not any(p["name"] == "chrono" for p in after), "Chrono must remain absent from GA4 lock"
+          rows = [p for p in after if p["name"].startswith("mcp-toolkit-")]
+          assert rows and all(p["source"] == toolkit for p in rows)
+          identities = lambda packages: {(p["name"],p["version"],p.get("source","workspace"),p.get("checksum","")) for p in packages}
+          old, new = identities(before), identities(after)
+          (root / "identity-delta.json").write_text(json.dumps({"removed": sorted(old-new), "added": sorted(new-old)}, indent=2) + "\n")
+          PY
+      - uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a
+        with:
+          name: ga4-rmcp317-native-lock
+          path: ${{ runner.temp }}/ga4-rmcp-lock/
+          retention-days: 7
+          if-no-files-found: error
