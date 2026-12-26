@@ -706,8 +706,7 @@ async fn build_auth_surface_layer(
         .filter(|value| !value.is_empty())
         .map(str::to_string)
         .unwrap_or_else(|| base_url.clone());
-    let (default_authz, default_token) =
-        mcp_toolkit_http::oauth::fallback_oauth_endpoints(&issuer);
+    let (default_authz, default_token) = mcp_toolkit_http::oauth::fallback_oauth_endpoints(&issuer);
     let (
         authorization_endpoint,
         token_endpoint,
@@ -882,7 +881,9 @@ mod tests {
                 .expect("fixture discovery bind");
             let issuer = format!(
                 "http://{}",
-                discovery_listener.local_addr().expect("fixture discovery addr")
+                discovery_listener
+                    .local_addr()
+                    .expect("fixture discovery addr")
             );
             let reported = issuer.clone();
             let discovery = Router::new().route(
@@ -954,7 +955,9 @@ mod tests {
                 .route("/mcp", get(|| async { axum::http::StatusCode::OK }))
                 .layer(layer);
             let task = tokio::spawn(async move {
-                axum::serve(listener, app).await.expect("fixture auth server");
+                axum::serve(listener, app)
+                    .await
+                    .expect("fixture auth server");
             });
             let metadata: serde_json::Value = reqwest::Client::builder()
                 .no_proxy()
@@ -1012,7 +1015,10 @@ mod tests {
                     metadata["grant_types_supported"],
                     json!(["authorization_code"])
                 );
-                assert_eq!(metadata["client_id_metadata_document_supported"], json!(true));
+                assert_eq!(
+                    metadata["client_id_metadata_document_supported"],
+                    json!(true)
+                );
                 assert_eq!(
                     metadata["token_endpoint_auth_methods_supported"],
                     json!(["none"])
