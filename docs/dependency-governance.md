@@ -20,6 +20,20 @@
 - `mcp-toolkit-policy-core`: shared restricted SQL classifier reused for scratchpad guardrails.
 - `mcp-toolkit-testing` (dev): shared test helpers compatibility.
 
+## Current MCP source qualification
+
+The GA4 root workspace explicitly pins RMCP and its macros to the maintained
+3.17.0 SDK revision `8e189709e96ebb8ff99b6ae776060aad98166b99`, and all Toolkit
+crates to the protected source baseline `c4a33b64372835a28e92f0144141c9cc690a89e1`.
+The Toolkit override is root-workspace-local; GA4 retains its own exact SDK
+patch. Explicit RMCP features preserve the service/client transport capabilities
+without enabling the newly optional Chrono feature. Existing OAuth and Serde
+source-custody rules are unchanged. The shared typed telemetry additions do
+not configure an exporter or instrumentation in this consumer. Qualify the exact lock without broad
+dependency refresh, including the full disposable packaged modern HTTP,
+OAuth, TLS and quota fixtures; this is not a production release or a claim
+that every optional protocol extension is implemented.
+
 ## Not selected (for now)
 
 - Generated Google API Rust clients:
