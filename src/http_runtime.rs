@@ -645,20 +645,6 @@ fn public_base_url_from_resource_url(resource_url: &str) -> Option<String> {
     }
 }
 
-fn fallback_oauth_endpoints(issuer: &str) -> (String, String) {
-    let trimmed = issuer.trim_end_matches('/');
-    if trimmed.contains("/realms/") {
-        return (
-            format!("{trimmed}/protocol/openid-connect/auth"),
-            format!("{trimmed}/protocol/openid-connect/token"),
-        );
-    }
-    (
-        format!("{trimmed}/oauth/authorize"),
-        format!("{trimmed}/oauth/token"),
-    )
-}
-
 fn url_uses_insecure_http(value: &str) -> bool {
     value.trim().starts_with("http://")
 }
@@ -720,7 +706,7 @@ async fn build_auth_surface_layer(
         .filter(|value| !value.is_empty())
         .map(str::to_string)
         .unwrap_or_else(|| base_url.clone());
-    let (default_authz, default_token) = fallback_oauth_endpoints(&issuer);
+    let (default_authz, default_token) = mcp_toolkit_http::oauth::fallback_oauth_endpoints(&issuer);
     let (
         authorization_endpoint,
         token_endpoint,
@@ -840,6 +826,210 @@ mod tests {
         header_text, public_base_url_from_resource_url, request_has_inbound_auth,
         request_host_for_log, request_targets_mcp,
     };
+
+    #[test]
+    fn shared_fallback_preserves_generic_and_realm_issuer_paths() {
+        let cases = [
+            (
+                "https://issuer.example.com",
+                "https://issuer.example.com/oauth/authorize",
+                "https://issuer.example.com/oauth/token",
+            ),
+            (
+                "https://issuer.example.com/",
+                "https://issuer.example.com/oauth/authorize",
+                "https://issuer.example.com/oauth/token",
+            ),
+            (
+                "https://issuer.example.com/tenant/",
+                "https://issuer.example.com/tenant/oauth/authorize",
+                "https://issuer.example.com/tenant/oauth/token",
+            ),
+            (
+                "https://issuer.example.com/realms/test",
+                "https://issuer.example.com/realms/test/protocol/openid-connect/auth",
+                "https://issuer.example.com/realms/test/protocol/openid-connect/token",
+            ),
+            (
+                "https://issuer.example.com/base/realms/test/",
+                "https://issuer.example.com/base/realms/test/protocol/openid-connect/auth",
+                "https://issuer.example.com/base/realms/test/protocol/openid-connect/token",
+            ),
+            (
+                "http://127.0.0.1:9000/",
+                "http://127.0.0.1:9000/oauth/authorize",
+                "http://127.0.0.1:9000/oauth/token",
+            ),
+        ];
+        for (issuer, expected_auth, expected_token) in cases {
+            let (auth, token) = mcp_toolkit_http::oauth::fallback_oauth_endpoints(issuer);
+            assert_eq!(auth, expected_auth, "issuer {issuer}");
+            assert_eq!(token, expected_token, "issuer {issuer}");
+        }
+    }
+
+    #[tokio::test]
+    async fn shared_fallback_preserves_configured_auth_surface_and_discovery_metadata() {
+        use axum::routing::get;
+        use axum::{Json, Router};
+        use mcp_toolkit_auth::{AuthConfig, AuthMode};
+        use serde_json::json;
+
+        for mismatched_issuer in [false, true] {
+            let discovery_listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+                .await
+                .expect("fixture discovery bind");
+            let issuer = format!(
+                "http://{}",
+                discovery_listener
+                    .local_addr()
+                    .expect("fixture discovery addr")
+            );
+            let reported = issuer.clone();
+            let discovery = Router::new().route(
+                "/.well-known/openid-configuration",
+                get(move || {
+                    let issuer = reported.clone();
+                    async move {
+                        Json(json!({
+                            "issuer": if mismatched_issuer { format!("{issuer}/other") } else { issuer.clone() },
+                            "authorization_endpoint": format!("{issuer}/discovered/authorize"),
+                            "token_endpoint": format!("{issuer}/discovered/token"),
+                            "jwks_uri": format!("{issuer}/discovered/jwks"),
+                            "registration_endpoint": format!("{issuer}/discovered/register"),
+                            "device_authorization_endpoint": format!("{issuer}/discovered/device"),
+                            "grant_types_supported": ["authorization_code"],
+                            "client_id_metadata_document_supported": true,
+                            "token_endpoint_auth_methods_supported": ["none"],
+                            "code_challenge_methods_supported": ["S256"]
+                        }))
+                    }
+                }),
+            );
+            let discovery_task = tokio::spawn(async move {
+                axum::serve(discovery_listener, discovery)
+                    .await
+                    .expect("fixture discovery server");
+            });
+            let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+                .await
+                .expect("fixture surface bind");
+            let addr = listener.local_addr().expect("fixture surface addr");
+            let mut auth_config = AuthConfig::default();
+            auth_config.mode = AuthMode::Jwks;
+            auth_config.issuer = Some(issuer.clone());
+            auth_config.audience = Some("fixture-audience".to_string());
+            auth_config.jwks_url = Some(format!("{issuer}/configured/jwks"));
+            let mut settings = crate::http_config::HttpSettings {
+                bind_addr: addr,
+                allow_non_loopback: false,
+                allow_local_single_user_scratchpad_http: false,
+                allowed_hosts: ["127.0.0.1".to_string()].into_iter().collect(),
+                allowed_cidrs: Vec::new(),
+                tls_cert_path: None,
+                tls_key_path: None,
+                auth: crate::http_config::HttpAuthSettings {
+                    enabled: true,
+                    realm: "fixture".to_string(),
+                    resource_url: Some(format!("http://{addr}/mcp")),
+                    issuer: Some(issuer.clone()),
+                    required_scopes: vec!["ga4:read".to_string()],
+                    scopes_supported: vec!["ga4:read".to_string()],
+                    allowed_client_ids: Vec::new(),
+                    auth_config,
+                },
+                stateless_http: false,
+            };
+            let (layer, _) = super::build_auth_surface_layer(&settings)
+                .await
+                .expect("fixture auth surface")
+                .expect("auth enabled");
+            settings.auth.enabled = false;
+            assert!(
+                super::build_auth_surface_layer(&settings)
+                    .await
+                    .expect("disabled auth")
+                    .is_none()
+            );
+            let app = Router::new()
+                .route("/mcp", get(|| async { axum::http::StatusCode::OK }))
+                .layer(layer);
+            let task = tokio::spawn(async move {
+                axum::serve(listener, app)
+                    .await
+                    .expect("fixture auth server");
+            });
+            let metadata: serde_json::Value = reqwest::Client::builder()
+                .no_proxy()
+                .build()
+                .expect("fixture client")
+                .get(format!(
+                    "http://{addr}/.well-known/oauth-authorization-server/mcp"
+                ))
+                .timeout(std::time::Duration::from_secs(5))
+                .send()
+                .await
+                .expect("fixture metadata response")
+                .error_for_status()
+                .expect("fixture metadata status")
+                .json()
+                .await
+                .expect("fixture metadata JSON");
+            task.abort();
+            discovery_task.abort();
+            assert_eq!(metadata["issuer"], json!(&issuer));
+            assert_eq!(
+                metadata["jwks_uri"],
+                json!(format!("{issuer}/configured/jwks"))
+            );
+            if mismatched_issuer {
+                assert_eq!(
+                    metadata["authorization_endpoint"],
+                    json!(format!("{issuer}/oauth/authorize"))
+                );
+                assert_eq!(
+                    metadata["token_endpoint"],
+                    json!(format!("{issuer}/oauth/token"))
+                );
+                assert!(metadata["registration_endpoint"].is_null());
+                assert!(metadata["device_authorization_endpoint"].is_null());
+                assert!(metadata["client_id_metadata_document_supported"].is_null());
+            } else {
+                assert_eq!(
+                    metadata["authorization_endpoint"],
+                    json!(format!("{issuer}/discovered/authorize"))
+                );
+                assert_eq!(
+                    metadata["token_endpoint"],
+                    json!(format!("{issuer}/discovered/token"))
+                );
+                assert_eq!(
+                    metadata["registration_endpoint"],
+                    json!(format!("{issuer}/discovered/register"))
+                );
+                assert_eq!(
+                    metadata["device_authorization_endpoint"],
+                    json!(format!("{issuer}/discovered/device"))
+                );
+                assert_eq!(
+                    metadata["grant_types_supported"],
+                    json!(["authorization_code"])
+                );
+                assert_eq!(
+                    metadata["client_id_metadata_document_supported"],
+                    json!(true)
+                );
+                assert_eq!(
+                    metadata["token_endpoint_auth_methods_supported"],
+                    json!(["none"])
+                );
+                assert_eq!(
+                    metadata["code_challenge_methods_supported"],
+                    json!(["S256"])
+                );
+            }
+        }
+    }
 
     #[test]
     fn request_targets_mcp_matches_expected_paths() {
